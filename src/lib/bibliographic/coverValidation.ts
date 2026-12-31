@@ -1,4 +1,4 @@
-import { CoverCandidate } from './types';
+import { CoverCandidate } from './types.js';
 
 export interface CoverValidationOptions {
   fetchImpl?: typeof fetch;

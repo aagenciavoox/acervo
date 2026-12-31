@@ -1,10 +1,10 @@
-import { getEquivalentIsbnSet, normalizeIsbnClean } from '../isbn';
-import { sanitizeCoverUrl } from '../coverValidation';
+import { getEquivalentIsbnSet, normalizeIsbnClean } from '../isbn.js';
+import { sanitizeCoverUrl } from '../coverValidation.js';
 import {
   BIBLIOGRAPHIC_PROVIDER_LABELS,
   CoverCandidate,
   ProviderBookCandidate,
-} from '../types';
+} from '../types.js';
 import {
   AdapterCallContext,
   AdapterCallResult,
@@ -15,7 +15,7 @@ import {
   normalizeLanguagePt,
   parseRetryAfterHeader,
   parseYear,
-} from './brasilApiAdapter';
+} from './brasilApiAdapter.js';
 
 /**
  * Official ISBNLab REST API (`Book-edition.free` OpenAPI schema verified from

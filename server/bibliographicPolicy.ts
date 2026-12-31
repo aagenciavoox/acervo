@@ -1,6 +1,6 @@
 import { isIP } from 'node:net';
-import { resolveRuntimeConfig } from '../src/lib/bibliographic/orchestrator';
-import { BibliographicRuntimeConfig, BibliographicProviderId } from '../src/lib/bibliographic/types';
+import { resolveRuntimeConfig } from '../src/lib/bibliographic/orchestrator.js';
+import { BibliographicRuntimeConfig, BibliographicProviderId } from '../src/lib/bibliographic/types.js';
 
 const providerIds: BibliographicProviderId[] = [
   'bookinfo','brasilapi_cbl','brasilapi_mercado_editorial','google_books','isbnlab','open_library',

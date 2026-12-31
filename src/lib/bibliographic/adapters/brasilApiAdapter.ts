@@ -1,12 +1,12 @@
-import { getEquivalentIsbnSet, isBrazilianIsbn, normalizeIsbnClean } from '../isbn';
-import { sanitizeCoverUrl } from '../coverValidation';
+import { getEquivalentIsbnSet, isBrazilianIsbn, normalizeIsbnClean } from '../isbn.js';
+import { sanitizeCoverUrl } from '../coverValidation.js';
 import {
   BIBLIOGRAPHIC_PROVIDER_LABELS,
   BibliographicProviderId,
   CoverCandidate,
   ProviderBookCandidate,
   ProviderCallStatus,
-} from '../types';
+} from '../types.js';
 
 export interface AdapterCallContext {
   isbn: string;

@@ -2,13 +2,13 @@ import {
   buildProviderStatusList,
   lookupMultiProviderIsbn,
   resolveRuntimeConfig,
-} from './orchestrator';
+} from './orchestrator.js';
 import {
   BibliographicRuntimeConfig,
   MergedBibliographicRecord,
   ProviderStatusSummary,
-} from './types';
-import { sharedRateLimiter } from './rateLimiter';
+} from './types.js';
+import { sharedRateLimiter } from './rateLimiter.js';
 
 const RUNTIME_CONFIG_STORAGE_KEY = 'acervo_bibliographic_runtime_config_v1';
 

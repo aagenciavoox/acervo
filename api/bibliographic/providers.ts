@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { allowBibliographicRequest, parsePreferenceHeader, readSmallJson } from '../../server/vercelApiGuard';
-import { handleGetProviders } from '../../server/bibliographicServer';
+import { allowBibliographicRequest, parsePreferenceHeader, readSmallJson } from '../../server/vercelApiGuard.js';
+import { handleGetProviders } from '../../server/bibliographicServer.js';
 
 type VercelRequest = IncomingMessage & {
   method?: string;

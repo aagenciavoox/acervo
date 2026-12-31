@@ -1,6 +1,6 @@
-import { parseAndNormalizeIsbn } from './isbn';
-import { extractPopulatedFields, mergeProviderCandidates } from './merger';
-import { ProviderRateLimiterRegistry, sharedRateLimiter } from './rateLimiter';
+import { parseAndNormalizeIsbn } from './isbn.js';
+import { extractPopulatedFields, mergeProviderCandidates } from './merger.js';
+import { ProviderRateLimiterRegistry, sharedRateLimiter } from './rateLimiter.js';
 import {
   BIBLIOGRAPHIC_PROVIDER_LABELS,
   BibliographicProviderId,
@@ -12,19 +12,19 @@ import {
   ProviderBookCandidate,
   ProviderStatusSummary,
   ProviderTrace,
-} from './types';
+} from './types.js';
 import {
   AdapterCallContext,
   AdapterCallResult,
   fetchBrasilApiProvider,
-} from './adapters/brasilApiAdapter';
-import { fetchGoogleBooksProvider } from './adapters/googleBooksAdapter';
-import { fetchOpenLibraryProvider } from './adapters/openLibraryAdapter';
-import { fetchIsbnLabProvider } from './adapters/isbnLabAdapter';
+} from './adapters/brasilApiAdapter.js';
+import { fetchGoogleBooksProvider } from './adapters/googleBooksAdapter.js';
+import { fetchOpenLibraryProvider } from './adapters/openLibraryAdapter.js';
+import { fetchIsbnLabProvider } from './adapters/isbnLabAdapter.js';
 import {
   fetchBookinfoProvider,
   isBookinfoReadyOnServer,
-} from './adapters/bookinfoAdapter';
+} from './adapters/bookinfoAdapter.js';
 
 /**
  * Server-side credentials container — populated ONLY on the server from `process.env`.

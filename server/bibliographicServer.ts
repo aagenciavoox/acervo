@@ -6,20 +6,20 @@ import {
   buildProviderStatusList,
   lookupMultiProviderIsbn,
   ServerProviderCredentials,
-} from '../src/lib/bibliographic/orchestrator';
+} from '../src/lib/bibliographic/orchestrator.js';
 import {
   BibliographicRuntimeConfig,
   MergedBibliographicRecord,
-} from '../src/lib/bibliographic/types';
-import { isBookinfoReadyOnServer } from '../src/lib/bibliographic/adapters/bookinfoAdapter';
-import { validateCoverCandidate } from '../src/lib/bibliographic/coverValidation';
+} from '../src/lib/bibliographic/types.js';
+import { isBookinfoReadyOnServer } from '../src/lib/bibliographic/adapters/bookinfoAdapter.js';
+import { validateCoverCandidate } from '../src/lib/bibliographic/coverValidation.js';
 import {
   detectNonBookProductBarcode,
   parseAndNormalizeIsbn,
-} from '../src/lib/bibliographic/isbn';
-import { sharedRateLimiter } from '../src/lib/bibliographic/rateLimiter';
-import { allowServerCoverUrl, credentialsAllowed, sanitizePreferences } from './bibliographicPolicy';
-import { parsePreferenceHeader } from './vercelApiGuard';
+} from '../src/lib/bibliographic/isbn.js';
+import { sharedRateLimiter } from '../src/lib/bibliographic/rateLimiter.js';
+import { allowServerCoverUrl, credentialsAllowed, sanitizePreferences } from './bibliographicPolicy.js';
+import { parsePreferenceHeader } from './vercelApiGuard.js';
 
 // Load server-only env files (.env and .env.local) when running locally.
 // On Vercel, process.env is populated securely from Vercel Project Environment Variables.

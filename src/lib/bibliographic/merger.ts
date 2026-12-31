@@ -1,5 +1,5 @@
-import { parseAndNormalizeIsbn } from './isbn';
-import { CoverValidationOptions, validateCoverCandidates } from './coverValidation';
+import { parseAndNormalizeIsbn } from './isbn.js';
+import { CoverValidationOptions, validateCoverCandidates } from './coverValidation.js';
 import {
   BIBLIOGRAPHIC_PROVIDER_LABELS,
   BibliographicFieldName,
@@ -11,7 +11,7 @@ import {
   MergedBibliographicRecord,
   ProviderBookCandidate,
   ProviderTrace,
-} from './types';
+} from './types.js';
 
 const FIELD_LABELS_PT: Record<BibliographicFieldName, string> = {
   title: 'Título',

@@ -6,7 +6,7 @@ import {
   ProviderHealthState,
   ProviderQuotaInfo,
   ProviderStatusSummary,
-} from './types';
+} from './types.js';
 
 interface ProviderStaticMeta {
   family: ProviderFamilyId;
