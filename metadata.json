@@ -1,0 +1,6 @@
+{
+  "name": "Acervo",
+  "description": "Painel e catálogo pessoal de livros físicos com mapa das 10 estantes e 71 prateleiras, diversidade do acervo, perfil literário, séries, parcerias editoriais e pendências de organização.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
