@@ -17,9 +17,10 @@ import {
   detectNonBookProductBarcode,
   parseAndNormalizeIsbn,
 } from '../src/lib/bibliographic/isbn.js';
-import { sharedRateLimiter } from '../src/lib/bibliographic/rateLimiter.js';
+import { sharedRateLimiter, ProviderRateLimiterRegistry } from '../src/lib/bibliographic/rateLimiter.js';
 import { allowServerCoverUrl, credentialsAllowed, sanitizePreferences } from './bibliographicPolicy.js';
 import { parsePreferenceHeader } from './vercelApiGuard.js';
+import { ownerAccessConfigured } from './ownerAccess.js';
 
 // Load server-only env files (.env and .env.local) when running locally.
 // On Vercel, process.env is populated securely from Vercel Project Environment Variables.
@@ -35,8 +36,8 @@ for (const envFile of ['.env', '.env.local']) {
  * Reads credentials strictly from server-side `process.env`.
  * Secrets are NEVER returned in HTTP responses, NEVER persisted in frontend storage, and NEVER logged.
  */
-export function readServerCredentialsFromEnv(): ServerProviderCredentials {
-  if (!credentialsAllowed()) return {};
+export function readServerCredentialsFromEnv(ownerAuthorized = false): ServerProviderCredentials {
+  if (!credentialsAllowed(process.env, ownerAuthorized)) return {};
   return {
     googleBooksApiKey: process.env.GOOGLE_BOOKS_API_KEY?.trim() || undefined,
     isbnLabApiToken: process.env.ISBNLAB_API_TOKEN?.trim() || undefined,
@@ -55,9 +56,9 @@ const SERVER_FOUND_TTL_MS = 24 * 60 * 60 * 1000;
 const SERVER_NOT_FOUND_TTL_MS = 60 * 60 * 1000;
 
 // Shared runtime state (persisted in-memory across warm requests on Node/Vercel)
-function safeConfig(raw?: unknown): BibliographicRuntimeConfig {
+function safeConfig(raw?: unknown, ownerAuthorized = false): BibliographicRuntimeConfig {
   const config = sanitizePreferences(raw);
-  const credentials = readServerCredentialsFromEnv();
+  const credentials = readServerCredentialsFromEnv(ownerAuthorized);
   if (!isBookinfoReadyOnServer({ baseUrl: credentials.bookinfoApiBaseUrl,
     apiKey: credentials.bookinfoApiToken, accessConfirmed: credentials.bookinfoAccessConfirmed })) {
     config.enabledByProvider.bookinfo = false;
@@ -66,19 +67,23 @@ function safeConfig(raw?: unknown): BibliographicRuntimeConfig {
 }
 const MAX_SERVER_CACHE = 500;
 const sharedServerCache = new Map<string, ServerCacheEntry>();
+const ownerRateLimiter = new ProviderRateLimiterRegistry();
 
-export function handleGetProviders(rawPreferences?: unknown) {
-  const runtimeConfig = safeConfig(rawPreferences);
-  const credentials = readServerCredentialsFromEnv();
+export function handleGetProviders(rawPreferences?: unknown, ownerAuthorized = false) {
+  const runtimeConfig = safeConfig(rawPreferences, ownerAuthorized);
+  const credentials = readServerCredentialsFromEnv(ownerAuthorized);
   const providers = buildProviderStatusList({
     runtimeConfig,
     credentials,
-    rateLimiter: sharedRateLimiter,
+    rateLimiter: ownerAuthorized ? ownerRateLimiter : sharedRateLimiter,
   });
   return {
     status: 200,
     body: {
       serverProxyActive: true,
+      ownerAccessAvailable: ownerAccessConfigured(),
+      ownerAccessRequired: process.env.VERCEL_ENV === 'production',
+      ownerAuthorized,
       secretsPolicy: 'server_env_only' as const,
       runtimeConfig,
       providers,
@@ -87,14 +92,14 @@ export function handleGetProviders(rawPreferences?: unknown) {
   };
 }
 
-export function handlePostProvidersConfig(rawBody: unknown) {
+export function handlePostProvidersConfig(rawBody: unknown, ownerAuthorized = false) {
   // Only return the caller's preferences; never change other users' settings, global quota or cache.
-  const out = handleGetProviders(rawBody);
+  const out = handleGetProviders(rawBody, ownerAuthorized);
   return { status: 200, body: { ...out.body, ok: true } };
 }
 
-export async function handleLookupIsbn(rawIsbn: string, bypassCache = false, rawPreferences?: unknown) {
-  const runtimeConfig = safeConfig(rawPreferences);
+export async function handleLookupIsbn(rawIsbn: string, bypassCache = false, rawPreferences?: unknown, ownerAuthorized = false) {
+  const runtimeConfig = safeConfig(rawPreferences, ownerAuthorized);
   const nonBook = detectNonBookProductBarcode(rawIsbn);
   if (nonBook) {
     return {
@@ -118,8 +123,8 @@ export async function handleLookupIsbn(rawIsbn: string, bypassCache = false, raw
     };
   }
 
-  const cacheKey = JSON.stringify([parsed.isbn13 ?? parsed.normalized, runtimeConfig]);
-  if (!bypassCache || !credentialsAllowed()) {
+  const cacheKey = JSON.stringify([parsed.isbn13 ?? parsed.normalized, runtimeConfig, credentialsAllowed(process.env, ownerAuthorized)]);
+  if (!bypassCache || !credentialsAllowed(process.env, ownerAuthorized)) {
     const cached = sharedServerCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
       return {
@@ -132,11 +137,11 @@ export async function handleLookupIsbn(rawIsbn: string, bypassCache = false, raw
     }
   }
 
-  const credentials = readServerCredentialsFromEnv();
+  const credentials = readServerCredentialsFromEnv(ownerAuthorized);
   const record = await lookupMultiProviderIsbn(parsed.normalized, {
     credentials,
     runtimeConfig,
-    rateLimiter: sharedRateLimiter,
+    rateLimiter: ownerAuthorized ? ownerRateLimiter : sharedRateLimiter,
     allowCoverNetworkUrl: allowServerCoverUrl,
   });
 

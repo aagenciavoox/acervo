@@ -1,3 +1,4 @@
+import { hasOwnerAccess, ownerAccessRequired } from '../../server/ownerAccess.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { allowBibliographicRequest, parsePreferenceHeader, readSmallJson } from '../../server/vercelApiGuard.js';
 import { handleValidateCover } from '../../server/bibliographicServer.js';
@@ -30,6 +31,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     sendJson(res, 405, { error: 'Método não permitido. Use POST.' });
     return;
   }
+  if (ownerAccessRequired() && !hasOwnerAccess(req)) { sendJson(res, 401, {error:'Acesso ao Acervo necessário.'}); return; }
   if (!allowBibliographicRequest(req, res)) { sendJson(res, 429, { error: 'Limite temporário de consultas.' }); return; }
   let body: unknown;
   try { body = await readSmallJson(req); } catch { sendJson(res, 400, { error: 'JSON inválido ou muito grande.' }); return; }

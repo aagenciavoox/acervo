@@ -18,6 +18,9 @@ export interface ProvidersApiResponse {
   runtimeConfig: BibliographicRuntimeConfig;
   providers: ProviderStatusSummary[];
   cacheEntries: number;
+  ownerAccessAvailable?: boolean;
+  ownerAccessRequired?: boolean;
+  ownerAuthorized?: boolean;
 }
 
 export function loadLocalBibliographicConfig(): BibliographicRuntimeConfig {
@@ -53,6 +56,19 @@ function canUseRelativeServerApi(): boolean {
   );
 }
 
+export async function changeOwnerAccess(code?: string): Promise<void> {
+  const resp = await fetch('/api/bibliographic/access', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json','Accept':'application/json'},
+    credentials: 'same-origin',
+    body: JSON.stringify(code === undefined ? {logout:true} : {code}),
+  });
+  if (!resp.ok) {
+    const body = await resp.json().catch(()=>({}));
+    throw new Error(body.error || 'Não foi possível alterar o acesso.');
+  }
+}
+
 /**
  * Fetches live provider health, server credential presence (NEVER secrets), quotas, and priority order.
  */
@@ -67,6 +83,8 @@ export async function fetchBibliographicProviderStatus(): Promise<ProvidersApiRe
       if (resp.ok) {
         const data = (await resp.json()) as ProvidersApiResponse;
         if (data.runtimeConfig) {
+          // Keep Bookinfo preference until the owner signs in; a public status response cannot disable it permanently.
+          if (!data.ownerAuthorized) data.runtimeConfig.enabledByProvider.bookinfo = localConfig.enabledByProvider.bookinfo;
           saveLocalBibliographicConfig(data.runtimeConfig);
         }
         return data;
@@ -182,6 +200,7 @@ export async function executeMultiProviderLookup(
       if (resp.ok) {
         return (await resp.json()) as MergedBibliographicRecord;
       }
+      if (resp.status === 401) { window.dispatchEvent(new Event('acervo:locked')); return { isbn, isbn13:null,isbn10:null,isBrazilianIsbn:false,overallStatus:'service_unavailable',fromCache:false,fetchedAt:new Date().toISOString(),title:'',authors:[],translators:[],illustrators:[],publisher:'',publicationYear:null,language:'',pages:0,format:'impresso',genres:[],subjects:[],coverUrl:null,fieldProvenance:{},conflicts:[],coverCandidates:[],rejectedCoverCandidates:[],providerTraces:[],primarySource:null,error:'Acesso ao Acervo necessário.' }; }
       if (resp.status === 429) {
         return {
           isbn, isbn13: null, isbn10: null, isBrazilianIsbn: false,

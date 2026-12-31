@@ -1,3 +1,4 @@
+import { hasOwnerAccess } from '../../server/ownerAccess.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { allowBibliographicRequest, parsePreferenceHeader, readSmallJson } from '../../server/vercelApiGuard.js';
 import { handleGetProviders } from '../../server/bibliographicServer.js';
@@ -31,6 +32,6 @@ export default function handler(req: VercelRequest, res: VercelResponse) {
     return;
   }
   if (!allowBibliographicRequest(req, res)) { sendJson(res, 429, { error: 'Limite temporário de consultas.' }); return; }
-  const out = handleGetProviders(parsePreferenceHeader(req));
+  const out = handleGetProviders(parsePreferenceHeader(req), hasOwnerAccess(req));
   sendJson(res, out.status, out.body);
 }

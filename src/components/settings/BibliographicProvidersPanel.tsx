@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import {
   fetchBibliographicProviderStatus,
+  changeOwnerAccess,
   ProvidersApiResponse,
   updateBibliographicProviderConfig,
 } from '../../lib/bibliographic/client';
@@ -54,6 +55,7 @@ export function BibliographicProvidersPanel() {
   const [data, setData] = useState<ProvidersApiResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [accessError, setAccessError] = useState('');
   const [priorityTab, setPriorityTab] = useState<'br' | 'intl'>('br');
 
   const refresh = useCallback(async () => {
@@ -69,6 +71,17 @@ export function BibliographicProvidersPanel() {
   useEffect(() => {
     refresh();
   }, [refresh]);
+
+  const handleOwnerAccess = async (code?: string) => {
+    setSaving(true);
+    setAccessError('');
+    try {
+      await changeOwnerAccess(code);
+      window.dispatchEvent(new Event('acervo:locked'));
+    } catch (e) {
+      setAccessError(e instanceof Error ? e.message : 'Não foi possível liberar o acesso.');
+    } finally { setSaving(false); }
+  };
 
   const handleToggleProvider = async (provider: ProviderStatusSummary) => {
     if (!data) return;
@@ -190,6 +203,14 @@ export function BibliographicProvidersPanel() {
           {data?.serverProxyActive ? 'Proxy do servidor ativo' : 'Modo público local'}
         </span>
       </div>
+
+      {data?.ownerAuthorized && (
+        <div className="p-3 rounded-[5px] border border-[#e3e6ea] dark:border-[#26303d] flex flex-wrap gap-2 items-center justify-between text-[13px]">
+          <div className="flex items-center gap-2"><Lock className="w-4 h-4" /> Acesso privado ativo neste navegador.</div>
+          <button type="button" disabled={saving} onClick={()=>handleOwnerAccess()} className="border rounded px-3 py-1">Bloquear Acervo</button>
+          {accessError && <p role="alert" className="text-red-600 text-[12px]">{accessError}</p>}
+        </div>
+      )}
 
       {/* Seletor de ordem de prioridade (Edições Brasileiras vs Importadas) */}
       <div className="flex flex-wrap items-center justify-between gap-2">

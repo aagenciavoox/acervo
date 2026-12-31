@@ -7,10 +7,11 @@ import type { CoverCandidate } from '../src/lib/bibliographic/types';
 import { allowBibliographicRequest, readSmallJson } from './vercelApiGuard';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
-test('Vercel public mode never enables server credentials without explicit protected-deployment flag', () => {
+test('Vercel public mode never enables server credentials without verified owner access', () => {
   assert.equal(credentialsAllowed({ VERCEL: '1' }), false);
   assert.equal(credentialsAllowed({ VERCEL_ENV: 'preview', BIBLIOGRAPHIC_PROTECTED_DEPLOYMENT: 'false' }), false);
-  assert.equal(credentialsAllowed({ VERCEL_ENV: 'production', BIBLIOGRAPHIC_PROTECTED_DEPLOYMENT: 'true' }), true);
+  assert.equal(credentialsAllowed({ VERCEL_ENV: 'production', BIBLIOGRAPHIC_PROTECTED_DEPLOYMENT: 'true' }), false);
+  assert.equal(credentialsAllowed({ VERCEL_ENV: 'production' }, true), true);
   assert.equal(credentialsAllowed({}), true);
 });
 test('provider preferences are sanitized and do not mutate the global configuration', () => {

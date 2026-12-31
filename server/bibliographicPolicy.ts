@@ -25,11 +25,9 @@ export function sanitizePreferences(raw: unknown): BibliographicRuntimeConfig {
   });
 }
 
-export function credentialsAllowed(env: NodeJS.ProcessEnv = process.env): boolean {
+export function credentialsAllowed(env: NodeJS.ProcessEnv = process.env, ownerAuthorized = false): boolean {
   const deployed = env.VERCEL === '1' || Boolean(env.VERCEL_ENV);
-  // Server credentials must not be usable by arbitrary callers on a public deployment.
-  // Set the flag only after enabling owner-controlled deployment access protection.
-  return !deployed || env.BIBLIOGRAPHIC_PROTECTED_DEPLOYMENT === 'true';
+  return !deployed || ownerAuthorized;
 }
 
 const trustedCovers = new Set([

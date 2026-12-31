@@ -30,8 +30,8 @@ async function call(handler, req) {
 try {
   await Promise.all(['api', 'server', 'src/lib/bibliographic'].map(compile));
   const path = (name) => pathToFileURL(join(root, 'api/bibliographic', name)).href;
-  const [providers, lookup, config, cover] = await Promise.all(
-    ['providers.js', 'lookup/[isbn].js', 'providers/config.js', 'validate-cover.js'].map(name => import(path(name)))
+  const [providers, lookup, config, cover, access] = await Promise.all(
+    ['providers.js', 'lookup/[isbn].js', 'providers/config.js', 'validate-cover.js', 'access.js'].map(name => import(path(name)))
   );
   const status = await call(providers.default, {method:'GET'});
   assert.equal(status.status, 200);
@@ -43,7 +43,9 @@ try {
   assert.equal(prefs.status, 200);
   const invalidCover = await call(cover.default, {method:'POST',body:{url:''}});
   assert.equal(invalidCover.status, 400);
-  console.log('All 4 Vercel endpoints passed under native Node ESM.');
+  const denied = await call(access.default, {method:'GET'});
+  assert.equal(denied.status,405);
+  console.log('All 5 Vercel endpoints loaded and passed under native Node ESM.');
 } finally {
   await rm(root, {recursive:true, force:true});
 }
