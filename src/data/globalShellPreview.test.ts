@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  NotificationItem,
   countUnreadNotifications,
   createInitialGlobalShellState,
   formatFavoriteTargetKey,
@@ -11,22 +12,16 @@ import {
   searchGlobalIndex,
   toggleFavoritePin,
 } from './globalShellPreview';
-import { INITIAL_PREVIEW_CATALOG_ITEMS } from './libraryPreview';
-import { createInitialSeriesPreviewState } from './seriesPreview';
 import { createSeedState } from './seed';
 
 function buildTestSources() {
   const seed = createSeedState();
-  const seriesState = createInitialSeriesPreviewState();
   return {
     books: seed.books,
     authors: seed.authors,
     seriesList: seed.series,
     bookcases: seed.bookcases,
     authorsById: new Map(seed.authors.map((a) => [a.id, a])),
-    previewBooks: INITIAL_PREVIEW_CATALOG_ITEMS,
-    previewSeries: seriesState.seriesList,
-    previewUniverses: seriesState.universes,
   };
 }
 
@@ -35,14 +30,14 @@ test('global search matches shelf code E02-P03 with books and shelf hit', () => 
   const res = searchGlobalIndex('E02-P03', sources);
 
   assert.ok(res.books.length >= 1, 'Expected at least one book on E02-P03');
-  assert.ok(res.books.every((b) => b.locationCode === 'E02-P03' || b.title.length > 0));
+  assert.ok(res.books.every((b) => b.locationCode === 'E02-P03'));
   assert.ok(res.shelves.some((s) => s.code === 'E02-P03'), 'Expected E02-P03 shelf match');
 });
 
 test('global search matches hyphenated ISBN regardless of formatting', () => {
   const sources = buildTestSources();
-  const withHyphens = searchGlobalIndex('978-85-7326-412-8', sources);
-  const withoutHyphens = searchGlobalIndex('9788573264128', sources);
+  const withHyphens = searchGlobalIndex('978-85-7326-646-7', sources);
+  const withoutHyphens = searchGlobalIndex('9788573266467', sources);
 
   assert.ok(withHyphens.books.length >= 1, 'Hyphenated ISBN should return a book');
   assert.equal(withHyphens.books[0].title, withoutHyphens.books[0].title);
@@ -56,21 +51,31 @@ test('global search returns zero matches for unknown term', () => {
   assert.equal(res.shelves.length, 0);
 });
 
-test('favorites support pin, reorder, rename without changing origin, and unpin', () => {
+test('favorites start empty and support pin, reorder, rename without changing origin, and unpin', () => {
   const state = createInitialGlobalShellState();
-  assert.equal(state.favorites.length, 3);
-  assert.deepEqual(
-    state.favorites.map((f) => f.label),
-    ['Espadas', 'Livros sem local', 'Cosmere']
-  );
+  assert.equal(state.favorites.length, 0);
 
-  // Pin a new filtered query
+  // Pin two real queries
+  const firstKey = formatFavoriteTargetKey({
+    kind: 'pagina',
+    view: 'estantes',
+  });
+  const withFirst = toggleFavoritePin(state.favorites, {
+    targetKey: firstKey,
+    kind: 'pagina',
+    label: 'Estantes',
+    originLabel: 'Estantes',
+    view: 'estantes',
+  });
+  assert.equal(withFirst.pinned, true);
+  assert.equal(withFirst.next.length, 1);
+
   const targetKey = formatFavoriteTargetKey({
     kind: 'consulta',
     view: 'biblioteca',
     filterPreset: { status: 'lendo' },
   });
-  const pinnedResult = toggleFavoritePin(state.favorites, {
+  const pinnedResult = toggleFavoritePin(withFirst.next, {
     targetKey,
     kind: 'consulta',
     label: 'Em leitura',
@@ -79,16 +84,16 @@ test('favorites support pin, reorder, rename without changing origin, and unpin'
     filterPreset: { status: 'lendo' },
   });
   assert.equal(pinnedResult.pinned, true);
-  assert.equal(pinnedResult.next.length, 4);
+  assert.equal(pinnedResult.next.length, 2);
 
   // Rename shortcut preserves originLabel & targetKey
-  const renamed = renameFavoriteItem(pinnedResult.next, pinnedResult.next[3].id, 'Leituras atuais');
-  assert.equal(renamed[3].label, 'Leituras atuais');
-  assert.equal(renamed[3].originLabel, 'Biblioteca · Lendo');
-  assert.equal(renamed[3].targetKey, targetKey);
+  const renamed = renameFavoriteItem(pinnedResult.next, pinnedResult.next[1].id, 'Leituras atuais');
+  assert.equal(renamed[1].label, 'Leituras atuais');
+  assert.equal(renamed[1].originLabel, 'Biblioteca · Lendo');
+  assert.equal(renamed[1].targetKey, targetKey);
 
   // Reorder moves item cleanly
-  const reordered = reorderFavoritesList(renamed, 3, 0);
+  const reordered = reorderFavoritesList(renamed, 1, 0);
   assert.equal(reordered[0].label, 'Leituras atuais');
 
   // Unpin removes shortcut only
@@ -100,17 +105,39 @@ test('favorites support pin, reorder, rename without changing origin, and unpin'
     view: 'biblioteca',
   });
   assert.equal(unpinned.pinned, false);
-  assert.equal(unpinned.next.length, 3);
+  assert.equal(unpinned.next.length, 1);
 });
 
-test('notifications track unread state individually and mark all as read', () => {
+test('notifications start empty and track unread state individually and mark all as read', () => {
   const state = createInitialGlobalShellState();
-  const initialUnread = countUnreadNotifications(state.notifications);
-  assert.equal(initialUnread, 3);
+  assert.equal(state.notifications.length, 0);
 
-  const afterSingle = markNotificationAsRead(state.notifications, 'notif-fila-1');
-  assert.equal(countUnreadNotifications(afterSingle), 2);
-  assert.equal(afterSingle.find((n) => n.id === 'notif-fila-1')?.read, true);
+  const realNotifications: NotificationItem[] = [
+    {
+      id: 'notif-real-1',
+      period: 'hoje',
+      title: 'Livro cadastrado',
+      context: 'Duna salvo em E01-P01.',
+      timeLabel: 'Agora',
+      read: false,
+      action: { kind: 'abrir_biblioteca', label: 'Ver biblioteca' },
+    },
+    {
+      id: 'notif-real-2',
+      period: 'hoje',
+      title: 'ISBN pendente',
+      context: 'Item aguardando revisão.',
+      timeLabel: 'Agora',
+      read: false,
+      action: { kind: 'ver_pendencias', label: 'Ver pendências' },
+    },
+  ];
+
+  assert.equal(countUnreadNotifications(realNotifications), 2);
+
+  const afterSingle = markNotificationAsRead(realNotifications, 'notif-real-1');
+  assert.equal(countUnreadNotifications(afterSingle), 1);
+  assert.equal(afterSingle.find((n) => n.id === 'notif-real-1')?.read, true);
 
   const afterAll = markAllNotificationsAsRead(afterSingle);
   assert.equal(countUnreadNotifications(afterAll), 0);

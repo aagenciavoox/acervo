@@ -1,9 +1,11 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
   CheckCircle2,
   ClipboardList,
+  ImagePlus,
+  RefreshCw,
   Repeat,
   ScanBarcode,
   Trash2,
@@ -16,21 +18,22 @@ import {
   QUEUE_FILTER_LABELS,
   QUEUE_ORIGIN_LABELS,
   QueueFilter,
+  RealLibraryIsbnInfo,
   computeSimulationSummary,
   filterQueueItems,
-  findCatalogRecordByCode,
   formatLocationCode,
   getBookcaseByCode,
   getQueueCounts,
   isValidBarcodeFormat,
   normalizeBarcodePreservingZeros,
-  resolveSimulationOutcome,
 } from '../../data/intakePreview';
+import { compressImageToDataUrl } from '../../lib/bookLookup';
 import { PreviewNoticeLine } from './IntakeSessionBar';
 
 interface IntakeQueueReviewViewProps {
   queue: IntakeQueueItem[];
   activeFilter: QueueFilter;
+  realExistingIsbns?: Map<string, RealLibraryIsbnInfo>;
   onChangeFilter: (filter: QueueFilter) => void;
   onToggleDuplicateResolution: (itemId: string) => void;
   onUpdateItem: (
@@ -40,6 +43,7 @@ interface IntakeQueueReviewViewProps {
   onRemoveItem: (itemId: string) => void;
   onCommitReadyToLibrary: () => { added: number; extraCopies: number; pendingSaved: number };
   onSaveItemAsPending: (itemId: string) => void;
+  onRetryFailedLookups?: (itemIds?: string[]) => void;
   onClearQueue: () => void;
   onOpenReader: () => void;
   onOpenBulk: () => void;
@@ -59,6 +63,14 @@ const STATUS_OPTIONS: ReadingStatus[] = [
 ];
 
 function statusInfo(item: IntakeQueueItem) {
+  if (item.lookupStatus === 'service_unavailable') {
+    return {
+      label: 'Serviço indisponível',
+      sublabel: item.lookupError || 'Falha temporária na consulta — reprocessar em lote',
+      cls: 'text-[#9a6700] dark:text-[#e8b454]',
+      Icon: AlertCircle,
+    };
+  }
   if (item.status === 'pronto') {
     return {
       label: 'Pronto',
@@ -87,8 +99,11 @@ function statusInfo(item: IntakeQueueItem) {
   }
   if (item.status === 'preencher') {
     return {
-      label: 'Preencher',
-      sublabel: 'Sem título — fica pendente sem bloquear os demais',
+      label: item.lookupStatus === 'not_found' ? 'ISBN não encontrado' : 'Preencher',
+      sublabel:
+        item.lookupStatus === 'not_found'
+          ? 'Não localizado nas bases — preencha ou salve como pendência'
+          : 'Sem título — fica pendente sem bloquear os demais',
       cls: 'text-[#2e5a88] dark:text-[#7db0e0]',
       Icon: AlertCircle,
     };
@@ -101,30 +116,17 @@ function statusInfo(item: IntakeQueueItem) {
   };
 }
 
-function simulationResultLabel(result: NonNullable<IntakeQueueItem['simulationResult']>) {
-  switch (result) {
-    case 'cadastrado':
-      return { text: 'Cadastrado (simulado)', cls: 'text-[#1e5641] dark:text-[#6fd1a6]' };
-    case 'outro_exemplar':
-      return { text: 'Outro exemplar (simulado)', cls: 'text-[#1e5641] dark:text-[#6fd1a6]' };
-    case 'pulado_duplicado':
-      return { text: 'Duplicado pulado', cls: 'text-[#9a6700] dark:text-[#e8b454]' };
-    case 'pendente_sem_ficha':
-      return { text: 'Mantido pendente (sem ficha)', cls: 'text-[#2e5a88] dark:text-[#7db0e0]' };
-    case 'erro':
-      return { text: 'Mantido pendente (erro)', cls: 'text-[#8b2635] dark:text-[#f08b97]' };
-  }
-}
-
 export function IntakeQueueReviewView({
   queue,
   activeFilter,
+  realExistingIsbns,
   onChangeFilter,
   onToggleDuplicateResolution,
   onUpdateItem,
   onRemoveItem,
   onCommitReadyToLibrary,
   onSaveItemAsPending,
+  onRetryFailedLookups,
   onClearQueue,
   onOpenReader,
   onOpenBulk,
@@ -135,10 +137,15 @@ export function IntakeQueueReviewView({
   const [draftTitle, setDraftTitle] = useState('');
   const [draftIssue, setDraftIssue] = useState('');
   const [draftAuthor, setDraftAuthor] = useState('');
+  const [draftPublisher, setDraftPublisher] = useState('');
+  const [draftYear, setDraftYear] = useState('');
+  const [draftPages, setDraftPages] = useState('');
+  const [draftCoverUrl, setDraftCoverUrl] = useState<string | null>(null);
   const [draftBookcase, setDraftBookcase] = useState('E10');
   const [draftShelf, setDraftShelf] = useState(1);
   const [draftStatus, setDraftStatus] = useState<ReadingStatus>('nao_lido');
   const [draftError, setDraftError] = useState<string | null>(null);
+  const coverUploadRef = useRef<HTMLInputElement | null>(null);
 
   const [simPhase, setSimPhase] = useState<CommitPhase>('idle');
   const [lastCommitResult, setLastCommitResult] = useState<{
@@ -165,6 +172,10 @@ export function IntakeQueueReviewView({
     setDraftTitle(item.title);
     setDraftIssue(item.issueNumber ?? '');
     setDraftAuthor(item.author);
+    setDraftPublisher(item.publisher ?? '');
+    setDraftYear(item.year ?? '');
+    setDraftPages(item.pages ?? '');
+    setDraftCoverUrl(item.coverUrl ?? null);
     setDraftBookcase(item.bookcaseCode);
     setDraftShelf(item.shelfNumber);
     setDraftStatus(item.readingStatus);
@@ -174,6 +185,27 @@ export function IntakeQueueReviewView({
   const closeFillDrawer = () => {
     setEditingItemId(null);
     setDraftError(null);
+  };
+
+  const handleUploadEditionPhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const dataUrl = await compressImageToDataUrl(file);
+      setDraftCoverUrl(dataUrl);
+    } catch {
+      setDraftError('Não foi possível ler a foto selecionada.');
+    } finally {
+      if (coverUploadRef.current) coverUploadRef.current.value = '';
+    }
+  };
+
+  const applyConflictAlternative = (field: string, value: string) => {
+    if (field === 'title') setDraftTitle(value);
+    else if (field === 'authors') setDraftAuthor(value);
+    else if (field === 'publisher') setDraftPublisher(value);
+    else if (field === 'publicationYear') setDraftYear(value);
+    else if (field === 'pages') setDraftPages(value);
   };
 
   const handleSaveFill = (e: React.FormEvent) => {
@@ -191,7 +223,7 @@ export function IntakeQueueReviewView({
       return;
     }
 
-    const catalogHit = normCode ? findCatalogRecordByCode(normCode) : null;
+    const libraryHit = normCode ? realExistingIsbns?.get(normCode.toUpperCase()) : undefined;
     const isDuplicateInQueue =
       Boolean(normCode) &&
       queue.some(
@@ -200,18 +232,33 @@ export function IntakeQueueReviewView({
           other.code &&
           normalizeBarcodePreservingZeros(other.code).toUpperCase() === normCode.toUpperCase()
       );
-    const isDuplicateInLibrary = Boolean(catalogHit?.inExistingLibrary);
+    const isDuplicateInLibrary = Boolean(libraryHit);
 
     const nextStatus =
       isDuplicateInQueue || isDuplicateInLibrary ? 'repetido' : 'pronto';
     const locationCode = formatLocationCode(draftBookcase, draftShelf);
+
+    const editedFields: Array<'title' | 'author' | 'publisher' | 'year' | 'pages' | 'coverUrl'> = [
+      ...(editingItem.manuallyEditedFields ?? []),
+      'title',
+      ...(draftAuthor.trim() !== (editingItem.author ?? '') ? (['author'] as const) : []),
+      ...(draftPublisher.trim() !== (editingItem.publisher ?? '') ? (['publisher'] as const) : []),
+      ...(draftYear.trim() !== (editingItem.year ?? '') ? (['year'] as const) : []),
+      ...(draftPages.trim() !== (editingItem.pages ?? '') ? (['pages'] as const) : []),
+      ...(draftCoverUrl !== (editingItem.coverUrl ?? null) ? (['coverUrl'] as const) : []),
+    ];
 
     onUpdateItem(editingItem.id, {
       code: normCode,
       rawCode: draftCode.trim(),
       title: draftTitle.trim(),
       issueNumber: draftIssue.trim() || undefined,
-      author: draftAuthor.trim() || catalogHit?.author || '',
+      author: draftAuthor.trim() || libraryHit?.author || '',
+      publisher: draftPublisher.trim() || undefined,
+      year: draftYear.trim() || undefined,
+      pages: draftPages.trim() || undefined,
+      coverUrl: draftCoverUrl,
+      hasCover: Boolean(draftCoverUrl),
       bookcaseCode: draftBookcase,
       shelfNumber: draftShelf,
       locationCode,
@@ -222,9 +269,10 @@ export function IntakeQueueReviewView({
         : isDuplicateInLibrary
           ? 'na_biblioteca'
           : undefined,
-      duplicateRefTitle: isDuplicateInLibrary ? catalogHit?.title : undefined,
-      duplicateRefLocation: isDuplicateInLibrary ? catalogHit?.locationCode : undefined,
+      duplicateRefTitle: isDuplicateInLibrary ? libraryHit?.title : undefined,
+      duplicateRefLocation: isDuplicateInLibrary ? libraryHit?.locationCode : undefined,
       errorReason: undefined,
+      manuallyEditedFields: Array.from(new Set(editedFields)),
     });
 
     if (simPhase === 'done') {
@@ -233,6 +281,11 @@ export function IntakeQueueReviewView({
 
     closeFillDrawer();
   };
+
+  const failedLookupCount = useMemo(
+    () => queue.filter((item) => item.lookupStatus === 'service_unavailable').length,
+    [queue]
+  );
 
   const handleCommitQueue = () => {
     if (queue.length === 0) return;
@@ -270,6 +323,16 @@ export function IntakeQueueReviewView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {failedLookupCount > 0 && onRetryFailedLookups && (
+              <button
+                type="button"
+                onClick={() => onRetryFailedLookups()}
+                className="min-h-[40px] px-3 rounded-[5px] border border-[#b47b1e]/50 bg-[#fef6e4] dark:bg-[#5e4200]/25 text-[#9a6700] dark:text-[#e8b454] text-[13px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <RefreshCw className="w-4 h-4" />
+                Reprocessar falhas ({failedLookupCount})
+              </button>
+            )}
             <button
               type="button"
               onClick={onOpenReader}
@@ -577,13 +640,27 @@ export function IntakeQueueReviewView({
                               Salvar pendente
                             </button>
                           )}
-                          {(item.status === 'preencher' || item.status === 'erro') && (
+                          {(item.status === 'preencher' || item.status === 'erro') ? (
                             <button
                               type="button"
                               onClick={() => openFillDrawer(item)}
                               className="min-h-[34px] px-3 rounded-[4px] bg-[#1e5641] hover:bg-[#164231] dark:bg-[#2b7a5b] dark:hover:bg-[#35916d] text-white text-[12px] font-medium whitespace-nowrap"
                             >
                               {item.status === 'erro' ? 'Corrigir' : 'Preencher'}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => openFillDrawer(item)}
+                              className={`min-h-[34px] px-2.5 rounded-[4px] border text-[12px] font-medium whitespace-nowrap ${
+                                item.conflicts && item.conflicts.length > 0
+                                  ? 'border-[#d4be8d] bg-[#fcf7ec] text-[#8a6213] dark:border-[#634c1f] dark:bg-[#261f12] dark:text-[#e3be6d]'
+                                  : 'border-[#e3e6ea] dark:border-[#2a3441] text-[#121820] dark:text-[#e8edf3] hover:bg-[#f4f5f7] dark:hover:bg-[#1c2430]'
+                              }`}
+                            >
+                              {item.conflicts && item.conflicts.length > 0
+                                ? `Revisar (${item.conflicts.length})`
+                                : 'Editar / Capa'}
                             </button>
                           )}
                           <button
@@ -638,7 +715,7 @@ export function IntakeQueueReviewView({
               </button>
             </div>
 
-            <div className="p-5 space-y-4">
+            <div className="p-5 space-y-4 max-h-[75vh] overflow-y-auto">
               {draftError && (
                 <div className="px-3 py-2 rounded-[4px] bg-[#fdf2f4] dark:bg-[#2f1a1f] border border-[#8b2635]/30 text-[12.5px] text-[#8b2635] dark:text-[#f08b97]">
                   {draftError}
@@ -721,6 +798,172 @@ export function IntakeQueueReviewView({
                   className="w-full min-h-[40px] px-3 rounded-[5px] border border-[#d4d9e0] dark:border-[#2e3a48] bg-white dark:bg-[#0e1217] text-[13.5px] text-[#121820] dark:text-[#e8edf3] focus:outline-none focus:border-[#1e5641]"
                 />
               </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label
+                    htmlFor="fill-publisher"
+                    className="block text-[12px] font-medium text-[#4e5968] dark:text-[#a7b1bf] mb-1"
+                  >
+                    Editora
+                  </label>
+                  <input
+                    id="fill-publisher"
+                    type="text"
+                    value={draftPublisher}
+                    onChange={(e) => setDraftPublisher(e.target.value)}
+                    placeholder="Opcional"
+                    className="w-full min-h-[38px] px-2.5 rounded-[5px] border border-[#d4d9e0] dark:border-[#2e3a48] bg-white dark:bg-[#0e1217] text-[12.5px] text-[#121820] dark:text-[#e8edf3]"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="fill-year"
+                    className="block text-[12px] font-medium text-[#4e5968] dark:text-[#a7b1bf] mb-1"
+                  >
+                    Ano
+                  </label>
+                  <input
+                    id="fill-year"
+                    type="text"
+                    inputMode="numeric"
+                    value={draftYear}
+                    onChange={(e) => setDraftYear(e.target.value)}
+                    placeholder="Ex.: 2024"
+                    className="w-full min-h-[38px] px-2.5 rounded-[5px] border border-[#d4d9e0] dark:border-[#2e3a48] bg-white dark:bg-[#0e1217] font-mono-num text-[12.5px] text-[#121820] dark:text-[#e8edf3]"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="fill-pages"
+                    className="block text-[12px] font-medium text-[#4e5968] dark:text-[#a7b1bf] mb-1"
+                  >
+                    Páginas
+                  </label>
+                  <input
+                    id="fill-pages"
+                    type="text"
+                    inputMode="numeric"
+                    value={draftPages}
+                    onChange={(e) => setDraftPages(e.target.value)}
+                    placeholder="Opcional"
+                    className="w-full min-h-[38px] px-2.5 rounded-[5px] border border-[#d4d9e0] dark:border-[#2e3a48] bg-white dark:bg-[#0e1217] font-mono-num text-[12.5px] text-[#121820] dark:text-[#e8edf3]"
+                  />
+                </div>
+              </div>
+
+              {/* Capa da edição: escolher entre capas candidatas validadas ou importar foto própria */}
+              <div className="p-3 rounded-[5px] border border-[#eef0f3] dark:border-[#222b36] bg-[#f7f8f9] dark:bg-[#0e1217] space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[12px] font-semibold text-[#121820] dark:text-[#e8edf3]">
+                    Capa desta edição
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => coverUploadRef.current?.click()}
+                      className="inline-flex items-center gap-1 h-7 px-2.5 rounded-[4px] border border-[#d4d9e0] dark:border-[#2e3a48] bg-white dark:bg-[#151b23] text-[11.5px] font-medium text-[#1e5641] dark:text-[#6fd1a6] hover:bg-[#edf5f1]"
+                    >
+                      <ImagePlus className="w-3.5 h-3.5" />
+                      Importar foto
+                    </button>
+                    {draftCoverUrl && (
+                      <button
+                        type="button"
+                        onClick={() => setDraftCoverUrl(null)}
+                        className="h-7 px-2 rounded-[4px] text-[11.5px] text-[#8b2635] dark:text-[#f08b97] hover:underline"
+                      >
+                        Remover
+                      </button>
+                    )}
+                    <input
+                      ref={coverUploadRef}
+                      type="file"
+                      accept="image/*"
+                      className="hidden"
+                      onChange={handleUploadEditionPhoto}
+                    />
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2.5 overflow-x-auto pb-1">
+                  {draftCoverUrl ? (
+                    <img
+                      src={draftCoverUrl}
+                      alt="Capa selecionada"
+                      className="w-11 h-16 object-cover rounded-[3px] border-2 border-[#1e5641] shrink-0"
+                    />
+                  ) : (
+                    <div className="w-11 h-16 rounded-[3px] border border-dashed border-[#cfd5dd] dark:border-[#2e3a48] flex items-center justify-center text-[10px] text-[#6e7887] text-center px-1 shrink-0">
+                      Sem capa
+                    </div>
+                  )}
+
+                  {(editingItem.coverCandidates ?? []).map((cand, idx) => (
+                    <button
+                      key={`${cand.url}-${idx}`}
+                      type="button"
+                      onClick={() => setDraftCoverUrl(cand.url)}
+                      className={`p-1 rounded-[4px] border text-left shrink-0 transition-colors ${
+                        draftCoverUrl === cand.url
+                          ? 'border-[#1e5641] bg-[#edf5f1] dark:bg-[#142c22]'
+                          : 'border-[#e3e6ea] dark:border-[#2a3441] bg-white dark:bg-[#151b23]'
+                      }`}
+                    >
+                      <img
+                        src={cand.url}
+                        alt={`Capa candidata ${cand.sourceLabel}`}
+                        className="w-9 h-13 object-cover rounded-[2px] mx-auto"
+                      />
+                      <div className="text-[10px] text-[#4e5968] dark:text-[#a7b1bf] mt-1 max-w-[78px] truncate">
+                        {cand.sourceLabel}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Conflitos detectados entre provedores */}
+              {editingItem.conflicts && editingItem.conflicts.length > 0 && (
+                <div className="p-3 rounded-[5px] border border-[#e5d2aa] dark:border-[#523f19] bg-[#fcf7ec] dark:bg-[#261f12] space-y-2">
+                  <div className="text-[12px] font-semibold text-[#8a6213] dark:text-[#e3be6d]">
+                    Conflitos entre fontes ({editingItem.conflicts.length}) — revise ou escolha uma alternativa
+                  </div>
+                  <div className="space-y-1.5">
+                    {editingItem.conflicts.map((conflict) => (
+                      <div key={conflict.field} className="text-[11.5px] space-y-1">
+                        <div className="text-[#121820] dark:text-[#e8edf3]">
+                          <strong>{conflict.fieldLabel}:</strong> {conflict.chosenValue}{' '}
+                          <span className="text-[#6e7887]">({conflict.chosenSourceLabel})</span>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {conflict.alternatives.map((alt, idx) => (
+                            <button
+                              key={`${conflict.field}-${alt.source}-${idx}`}
+                              type="button"
+                              onClick={() => applyConflictAlternative(conflict.field, alt.value)}
+                              className="px-2 py-0.5 rounded-[4px] border border-[#d4be8d] dark:border-[#634c1f] bg-white dark:bg-[#151b23] text-[11px] text-[#121820] dark:text-[#e8edf3] hover:border-[#1e5641]"
+                            >
+                              Usar “{alt.value}” ({alt.sourceLabel})
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Origem registrada por campo */}
+              {editingItem.fieldProvenance && Object.keys(editingItem.fieldProvenance).length > 0 && (
+                <div className="text-[11px] text-[#6e7887] dark:text-[#8b98a8] leading-relaxed">
+                  <strong className="text-[#4e5968] dark:text-[#a7b1bf]">Fontes por campo:</strong>{' '}
+                  {Object.entries(editingItem.fieldProvenance)
+                    .slice(0, 6)
+                    .map(([field, info]) => `${field}: ${info.sourceLabel}`)
+                    .join(' · ')}
+                </div>
+              )}
 
               <div className="grid grid-cols-3 gap-3">
                 <div>

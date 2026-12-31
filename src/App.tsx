@@ -61,12 +61,16 @@ import {
   IntakePreviewScreen,
   IntakePreviewState,
   IntakeQueueItem,
+  RealLibraryBookSummary,
+  RealLibraryIsbnInfo,
   ScanEventEntry,
+  appendManualBookToReaderQueue,
   appendScannedCode,
   applyAsyncLookupResult,
   createInitialIntakePreviewState,
   fixPhotoBatchItemCode,
   formatLocationCode,
+  markQueueItemsForRetry,
   parseBulkListLines,
   processSmartScan,
   removeBulkListLine,
@@ -76,9 +80,10 @@ import {
   undoLastReaderItem,
   updateBulkListLine,
 } from './data/intakePreview';
-import { lookupBookByIsbn } from './lib/bookLookup';
+import { IsbnLookupOutcome, sharedIsbnLookupQueue } from './lib/bookLookup';
 import { getShelfLocationLabel, normalizeIsbn } from './lib/analytics';
 import { resolveBookcaseAndShelfIds } from './lib/locationCodes';
+import { computeShelfBaseCounts } from './lib/shelfPositioning';
 import { playScanSound } from './lib/scanAudio';
 import { ManualEntryPreviewView } from './components/intake/ManualEntryPreviewView';
 import { ContinuousReaderPreviewView } from './components/intake/ContinuousReaderPreviewView';
@@ -96,11 +101,10 @@ function hydrateIntakeStateFromLibrary(
         if (item && item.lookupStatus === 'loading') {
           return {
             ...item,
-            lookupStatus: 'not_found' as const,
-            status: item.title ? item.status : 'preencher',
-            errorReason:
-              item.errorReason ||
-              'Consulta interrompida ao recarregar a página. Preencha ou salve como pendente.',
+            lookupStatus: 'service_unavailable' as const,
+            lookupError:
+              item.lookupError ||
+              'Consulta interrompida ao recarregar a página.',
           };
         }
         return item;
@@ -128,7 +132,9 @@ function hydrateIntakeStateFromLibrary(
     soundEnabled: saved.soundEnabled !== undefined ? saved.soundEnabled : base.soundEnabled,
     bulkTab: saved.bulkTab || base.bulkTab,
     listRawText,
-    listLines: listRawText ? parseBulkListLines(listRawText) : [],
+    listLines: listRawText
+      ? parseBulkListLines(listRawText, undefined, new Map())
+      : [],
     queue: hydratedQueue,
     scanEvents: Array.isArray(saved.scanEvents) ? (saved.scanEvents as ScanEventEntry[]) : [],
     manualSavedIds: Array.isArray(saved.manualSavedIds) ? saved.manualSavedIds : [],
@@ -201,6 +207,7 @@ export default function App() {
     hydrateIntakeStateFromLibrary(lib.state.intake)
   );
   const intakeStateRef = useRef<IntakePreviewState>(intakeState);
+  const lastSavedIntakeSnapshotRef = useRef<LibraryState['intake'] | undefined>(lib.state.intake);
 
   useEffect(() => {
     intakeStateRef.current = intakeState;
@@ -212,28 +219,22 @@ export default function App() {
       const next = updater(intakeStateRef.current);
       intakeStateRef.current = next;
       setIntakeState(next);
-      lib.saveIntakeSnapshot(serializeIntakeSnapshot(next));
+      const snap = serializeIntakeSnapshot(next);
+      lastSavedIntakeSnapshotRef.current = snap;
+      lib.saveIntakeSnapshot(snap);
     },
     [lib.saveIntakeSnapshot]
   );
 
-  // Sync intake state cleanly if the user imports a full JSON backup or clears all books
-  const lastRevisionRef = useRef<number>(lib.state.revision);
+  // Sync intake state cleanly if the user imports a full JSON backup, resets seed, or clears all data
   useEffect(() => {
-    if (lib.state.revision !== lastRevisionRef.current) {
-      lastRevisionRef.current = lib.state.revision;
-      if (lib.state.intake) {
-        const persistedQueueLen = Array.isArray(lib.state.intake.queue)
-          ? lib.state.intake.queue.length
-          : 0;
-        if (persistedQueueLen === 0 && intakeStateRef.current.queue.length > 0 && lib.state.books.length === 0) {
-          const fresh = hydrateIntakeStateFromLibrary(lib.state.intake);
-          intakeStateRef.current = fresh;
-          setIntakeState(fresh);
-        }
-      }
+    if (lib.state.intake !== lastSavedIntakeSnapshotRef.current) {
+      lastSavedIntakeSnapshotRef.current = lib.state.intake;
+      const fresh = hydrateIntakeStateFromLibrary(lib.state.intake);
+      intakeStateRef.current = fresh;
+      setIntakeState(fresh);
     }
-  }, [lib.state.revision, lib.state.intake, lib.state.books.length]);
+  }, [lib.state.intake]);
 
   const favorites = useMemo<FavoriteItem[]>(
     () => (Array.isArray(lib.state.favorites) ? (lib.state.favorites as FavoriteItem[]) : []),
@@ -376,17 +377,25 @@ export default function App() {
 
   const getCurrentFavoriteCandidate = (): Omit<FavoriteItem, 'id' | 'createdAtLabel'> => {
     if (activeView === 'biblioteca' && hasActivePreviewFilters(libraryPreview.filters)) {
-      const chips = getActiveFilterChips(libraryPreview.filters);
+      const chips = getActiveFilterChips(libraryPreview.filters, {
+        bookcases: lib.state.bookcases,
+        authorsById: lib.authorsById,
+        seriesById: lib.seriesById,
+      });
       const preset: LibraryFilterPreset = {};
       if (libraryPreview.filters.query.trim()) preset.query = libraryPreview.filters.query.trim();
       if (libraryPreview.filters.status !== 'todos') preset.status = libraryPreview.filters.status;
       if (libraryPreview.filters.genre) preset.genre = libraryPreview.filters.genre;
+      if (libraryPreview.filters.authorId) preset.authorId = libraryPreview.filters.authorId;
+      if (libraryPreview.filters.seriesId) preset.seriesId = libraryPreview.filters.seriesId;
+      if (libraryPreview.filters.arcoCode) preset.arcoCode = libraryPreview.filters.arcoCode;
       if (libraryPreview.filters.bookcaseCode) {
         const bc = lib.state.bookcases.find((b) => b.code === libraryPreview.filters.bookcaseCode);
         if (bc) preset.bookcaseId = bc.id;
       }
       if (libraryPreview.filters.flag === 'sem_localizacao') preset.flag = 'sem_localizacao';
       else if (libraryPreview.filters.flag === 'sem_capa') preset.flag = 'sem_capa';
+      else if (libraryPreview.filters.flag === 'sem_classificacao') preset.flag = 'sem_classificacao';
       else if (libraryPreview.filters.flag === 'duas_edicoes') preset.flag = 'duplicados';
       else if (libraryPreview.filters.flag === 'revisao') preset.flag = 'revisao';
       else if (libraryPreview.filters.flag === 'em_serie') preset.flag = 'em_series';
@@ -633,28 +642,80 @@ export default function App() {
   };
 
   // Contagem real de exemplares já cadastrados por endereço físico (ex.: E01-P01 -> 3)
-  const realBaseCountsByLocation: Record<string, number> = {};
-  for (const book of lib.state.books) {
-    if (!book.bookcaseId || !book.shelfId) continue;
-    const bc = lib.state.bookcases.find((b) => b.id === book.bookcaseId);
-    const sh = bc?.shelves.find((s) => s.id === book.shelfId);
-    if (!bc || !sh) continue;
-    const loc = formatLocationCode(bc.code, sh.number);
-    realBaseCountsByLocation[loc] = (realBaseCountsByLocation[loc] ?? 0) + 1;
-  }
+  // Utiliza a mesma fonte única de posicionamento físico de todos os métodos de cadastro.
+  const realBaseCountsByLocation = useMemo(
+    () => computeShelfBaseCounts(lib.state.copies, lib.state.bookcases),
+    [lib.state.copies, lib.state.bookcases]
+  );
 
-  // Mapa real de ISBNs já cadastrados para aviso instantâneo de duplicidade
-  const realExistingLibraryIsbns = new Map<string, { title: string; locationCode: string }>();
-  for (const book of lib.state.books) {
-    if (!book.isbn) continue;
-    const norm = normalizeIsbn(book.isbn);
-    if (norm.length >= 10 && !realExistingLibraryIsbns.has(norm)) {
-      realExistingLibraryIsbns.set(norm, {
+  // Mapa real de ISBNs (livro + edições: isbn13, isbn10, barcode) para aviso instantâneo de duplicidade
+  const realExistingLibraryIsbns = useMemo(() => {
+    const map = new Map<string, RealLibraryIsbnInfo>();
+    const formatBookLoc = (book: Book): string => {
+      if (book.bookcaseId && book.shelfId) {
+        const bc = lib.state.bookcases.find((b) => b.id === book.bookcaseId);
+        const sh = bc?.shelves.find((s) => s.id === book.shelfId);
+        if (bc && sh) return formatLocationCode(bc.code, sh.number);
+      }
+      return getShelfLocationLabel(book, lib.state.bookcases);
+    };
+
+    const editionsById = new Map(lib.state.editions.map((e) => [e.id, e]));
+
+    for (const book of lib.state.books) {
+      const authorName = book.authorIds
+        .map((id) => lib.authorsById.get(id)?.name)
+        .filter(Boolean)
+        .join(', ');
+      const info: RealLibraryIsbnInfo = {
         title: book.title,
-        locationCode: getShelfLocationLabel(book, lib.state.bookcases),
-      });
+        author: authorName || undefined,
+        locationCode: formatBookLoc(book),
+        coverUrl: book.coverUrl ?? null,
+        coverTone: book.coverTone,
+        hasCover: Boolean(book.hasCover),
+        publisher: book.publisher || undefined,
+        year: book.publicationYear != null ? String(book.publicationYear) : undefined,
+        pages: book.pages > 0 ? String(book.pages) : undefined,
+      };
+
+      const edition = book.editionId ? editionsById.get(book.editionId) : undefined;
+      const candidateCodes = [book.isbn, edition?.isbn13, edition?.isbn10, edition?.barcode];
+      for (const raw of candidateCodes) {
+        if (!raw) continue;
+        const norm = normalizeIsbn(raw);
+        if (norm.length >= 10 && !map.has(norm)) {
+          map.set(norm, info);
+        }
+      }
     }
-  }
+    return map;
+  }, [lib.state.books, lib.state.editions, lib.state.bookcases, lib.authorsById]);
+
+  const realLibraryBookSummaries = useMemo<RealLibraryBookSummary[]>(() => {
+    return lib.state.books.map((book) => {
+      const authorName = book.authorIds
+        .map((id) => lib.authorsById.get(id)?.name)
+        .filter(Boolean)
+        .join(', ');
+      let loc = 'Sem localização';
+      if (book.bookcaseId && book.shelfId) {
+        const bc = lib.state.bookcases.find((b) => b.id === book.bookcaseId);
+        const sh = bc?.shelves.find((s) => s.id === book.shelfId);
+        if (bc && sh) loc = formatLocationCode(bc.code, sh.number);
+      }
+      return {
+        id: book.id,
+        title: book.title,
+        author: authorName,
+        isbn: book.isbn,
+        locationCode: loc,
+        coverUrl: book.coverUrl ?? null,
+        coverTone: book.coverTone,
+        hasCover: Boolean(book.hasCover),
+      };
+    });
+  }, [lib.state.books, lib.state.bookcases, lib.authorsById]);
 
   const commitQueueItemToRealLibrary = useCallback(
     (item: IntakeQueueItem, options?: { asPending?: boolean }): 'added' | 'extra' | 'pending' | 'skipped' => {
@@ -669,7 +730,8 @@ export default function App() {
         ? lib.state.editions.find(
             (e) =>
               (e.isbn13 && normalizeIsbn(e.isbn13) === normIsbn) ||
-              (e.isbn10 && normalizeIsbn(e.isbn10) === normIsbn)
+              (e.isbn10 && normalizeIsbn(e.isbn10) === normIsbn) ||
+              (e.barcode && normalizeIsbn(e.barcode) === normIsbn)
           )
         : undefined;
 
@@ -681,6 +743,7 @@ export default function App() {
           lib.addAdditionalCopy(existingEdition.id, {
             bookcaseId: ids.bookcaseId,
             shelfId: ids.shelfId,
+            shelfPosition: item.positionOnShelf ?? null,
           });
           return 'extra';
         }
@@ -724,20 +787,28 @@ export default function App() {
 
       lib.upsertBook({
         title: item.title?.trim() || item.code || 'Sem título',
+        subtitle: item.subtitle,
         newAuthorName: item.author?.trim() || 'Autor não informado',
+        translators: item.translators,
+        illustrators: item.illustrators,
         isbn: item.code || undefined,
         publisher: item.publisher?.trim() || 'Não informada',
+        imprint: item.imprint,
+        editionNumber: item.editionNumber,
         publicationYear: item.year ? Number.parseInt(item.year, 10) || null : null,
         pages: item.pages ? Number.parseInt(item.pages, 10) || 0 : 0,
         pagesRead:
           item.readingStatus === 'lido'
             ? Number.parseInt(item.pages ?? '0', 10) || 0
             : 0,
-        genre: 'Geral',
-        themes: [],
-        originalLanguage: 'Português',
+        genre: item.genre?.trim() || '',
+        themes: item.subjects ?? [],
+        synopsis: item.synopsis,
+        originalLanguage: item.language?.trim() || 'Português',
+        editionLanguage: item.language?.trim() || 'Português',
+        format: item.format === 'box' ? 'especial' : item.format ?? 'impresso',
         seriesId: null,
-        seriesVolume: null,
+        seriesVolume: item.seriesVolume ?? null,
         status: item.readingStatus,
         rating: null,
         acquisitionType: 'comprado',
@@ -755,11 +826,146 @@ export default function App() {
         forDeclutter: false,
         awaitingReview: false,
         notes: item.notes,
+        fieldProvenance: item.fieldProvenance,
       });
       return item.status === 'repetido' ? 'extra' : 'added';
     },
     [lib]
   );
+
+  const formatLookupSourceLabel = (source: string | undefined, fromCache: boolean): string => {
+    const base =
+      source === 'local'
+        ? 'Catálogo local'
+        : source === 'bookinfo'
+          ? 'Bookinfo Metadados'
+          : source === 'brasil_api'
+            ? 'BrasilAPI'
+            : source === 'google_books'
+              ? 'Google Books'
+              : source === 'isbnlab'
+                ? 'ISBNLab'
+                : source === 'open_library'
+                  ? 'Open Library'
+                  : 'Cache local';
+    return fromCache ? `${base} (cache)` : base;
+  };
+
+  const triggerAsyncLookups = useCallback(
+    (items: IntakeQueueItem[], options?: { bypassCache?: boolean }) => {
+      items.forEach((queued) => {
+        if (!queued.code || queued.lookupStatus !== 'loading') return;
+        sharedIsbnLookupQueue.enqueue({
+          itemId: queued.id,
+          isbn: queued.code,
+          bypassCache: options?.bypassCache,
+          onComplete: (targetItemId: string, outcome: IsbnLookupOutcome) => {
+            updateIntakeState((prev) =>
+              applyAsyncLookupResult(
+                prev,
+                targetItemId,
+                outcome.result
+                  ? {
+                      title: outcome.result.title,
+                      subtitle: outcome.result.subtitle,
+                      authorName: outcome.result.authorName,
+                      translators: outcome.result.translators,
+                      illustrators: outcome.result.illustrators,
+                      publisher: outcome.result.publisher,
+                      imprint: outcome.result.imprint,
+                      publicationYear: outcome.result.publicationYear,
+                      editionNumber: outcome.result.editionNumber,
+                      language: outcome.result.originalLanguage,
+                      pages: outcome.result.pages,
+                      genre: outcome.result.genre,
+                      subjects: outcome.result.subjects,
+                      seriesName: outcome.result.seriesName,
+                      seriesVolume: outcome.result.seriesVolume,
+                      synopsis: outcome.result.synopsis,
+                      format: outcome.result.format,
+                      coverUrl: outcome.result.coverUrl,
+                      source: formatLookupSourceLabel(outcome.result.source, outcome.fromCache),
+                      fieldProvenance: outcome.result.fieldProvenance as Record<
+                        string,
+                        { source: string; sourceLabel: string; fetchedAt: string }
+                      >,
+                      conflicts: outcome.result.conflicts,
+                      coverCandidates: outcome.result.coverCandidates,
+                    }
+                  : null,
+                {
+                  status: outcome.status,
+                  error: outcome.error,
+                  attempts: outcome.attempts,
+                }
+              )
+            );
+          },
+        });
+      });
+    },
+    [updateIntakeState]
+  );
+
+  const handleRetryFailedLookups = useCallback(
+    (itemIds?: string[]) => {
+      let toRetry: IntakeQueueItem[] = [];
+      updateIntakeState((prev) => {
+        const res = markQueueItemsForRetry(prev, itemIds);
+        toRetry = res.itemsToRetry;
+        return res.state;
+      });
+      if (toRetry.length > 0) {
+        triggerAsyncLookups(toRetry, { bypassCache: true });
+        lib.showToast(`Reprocessando ${toRetry.length} consulta(s) bibliográfica(s)...`);
+      }
+    },
+    [lib, triggerAsyncLookups, updateIntakeState]
+  );
+
+  // Recuperação automática de consultas interrompidas ao recarregar a página ou ao voltar a conexão
+  useEffect(() => {
+    const recover = () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      const interrupted = intakeStateRef.current.queue.filter(
+        (i) => i.code && i.lookupStatus === 'service_unavailable'
+      );
+      if (interrupted.length === 0) return;
+      let toRetry: IntakeQueueItem[] = [];
+      updateIntakeState((prev) => {
+        const res = markQueueItemsForRetry(
+          prev,
+          interrupted.map((i) => i.id)
+        );
+        toRetry = res.itemsToRetry;
+        return res.state;
+      });
+      if (toRetry.length > 0) {
+        triggerAsyncLookups(toRetry);
+      }
+    };
+
+    recover();
+    window.addEventListener('online', recover);
+    return () => window.removeEventListener('online', recover);
+  }, [triggerAsyncLookups, updateIntakeState]);
+
+  const handleAddManualBookInSequence = (input: { title: string; author?: string }) => {
+    const current = intakeStateRef.current;
+    const res = appendManualBookToReaderQueue(current, input, {
+      baseCountsByLocation: realBaseCountsByLocation,
+    });
+    if (res.error || !res.item) {
+      lib.showToast(res.error ?? 'Não foi possível inserir o livro.', 'error');
+      return;
+    }
+    intakeStateRef.current = res.state;
+    setIntakeState(res.state);
+    const snap = serializeIntakeSnapshot(res.state);
+    lastSavedIntakeSnapshotRef.current = snap;
+    lib.saveIntakeSnapshot(snap);
+    playScanSound('success', current.soundEnabled);
+  };
 
   const handleSmartContinuousScan = (rawCode: string, isTestCode = false) => {
     const current = intakeStateRef.current;
@@ -768,46 +974,19 @@ export default function App() {
       isTestCode,
       baseCountsByLocation: realBaseCountsByLocation,
       existingLibraryIsbns: realExistingLibraryIsbns,
+      disableMockCatalog: true,
     });
 
     intakeStateRef.current = result.state;
     setIntakeState(result.state);
-    lib.saveIntakeSnapshot(serializeIntakeSnapshot(result.state));
+    const snap = serializeIntakeSnapshot(result.state);
+    lastSavedIntakeSnapshotRef.current = snap;
+    lib.saveIntakeSnapshot(snap);
     playScanSound(result.sound, current.soundEnabled);
 
-    // Consulta bibliográfica assíncrona sem bloquear o leitor nem alterar ordem/posição física
-    const queued = result.queuedItemForLookup;
-    if (queued && queued.code) {
-      const targetItemId = queued.id;
-      const targetCode = queued.code;
-      lookupBookByIsbn(targetCode)
-        .then((found) => {
-          updateIntakeState((prev) =>
-            applyAsyncLookupResult(
-              prev,
-              targetItemId,
-              found
-                ? {
-                    title: found.title,
-                    authorName: found.authorName,
-                    publisher: found.publisher,
-                    publicationYear: found.publicationYear,
-                    pages: found.pages,
-                    coverUrl: found.coverUrl,
-                    source:
-                      found.source === 'local'
-                        ? 'Catálogo local'
-                        : found.source === 'google_books'
-                          ? 'Google Books'
-                          : 'Open Library',
-                  }
-                : null
-            )
-          );
-        })
-        .catch(() => {
-          updateIntakeState((prev) => applyAsyncLookupResult(prev, targetItemId, null));
-        });
+    // Consulta bibliográfica assíncrona controlada por fila concorrente sem bloquear o leitor
+    if (result.queuedItemForLookup) {
+      triggerAsyncLookups([result.queuedItemForLookup]);
     }
   };
 
@@ -1052,6 +1231,8 @@ export default function App() {
             <ManualEntryPreviewView
               defaults={intakeState.defaults}
               queue={intakeState.queue}
+              realBooks={realLibraryBookSummaries}
+              baseCountsByLocation={realBaseCountsByLocation}
               savedCount={intakeState.manualSavedIds.length}
               onUpdateDefaults={(defaults) =>
                 updateIntakeState((prev) => ({ ...prev, defaults }))
@@ -1068,7 +1249,8 @@ export default function App() {
                   ? lib.state.editions.find(
                       (e) =>
                         (e.isbn13 && normalizeIsbn(e.isbn13) === normIsbn) ||
-                        (e.isbn10 && normalizeIsbn(e.isbn10) === normIsbn)
+                        (e.isbn10 && normalizeIsbn(e.isbn10) === normIsbn) ||
+                        (e.barcode && normalizeIsbn(e.barcode) === normIsbn)
                     )
                   : undefined;
 
@@ -1080,6 +1262,7 @@ export default function App() {
                   lib.addAdditionalCopy(existingEdition.id, {
                     bookcaseId: ids.bookcaseId,
                     shelfId: ids.shelfId,
+                    shelfPosition: item.positionOnShelf ?? null,
                   });
                 } else {
                   lib.upsertBook({
@@ -1095,7 +1278,7 @@ export default function App() {
                         : 0,
                     genre: item.publicationKind === 'gibi' ? 'Quadrinhos' : 'Geral',
                     themes: [],
-                    originalLanguage: 'Português',
+                    originalLanguage: item.language?.trim() || 'Português',
                     seriesId: null,
                     seriesVolume: null,
                     status: item.readingStatus,
@@ -1166,6 +1349,10 @@ export default function App() {
               }
               onSaveReadyToLibrary={handleSaveReadyReaderItems}
               onSavePendingToLibrary={handleSavePendingReaderItems}
+              onSaveSinglePending={handleSaveSingleQueueItemAsPending}
+              onAddManualBookInSequence={handleAddManualBookInSequence}
+              onRetryFailedLookups={() => handleRetryFailedLookups()}
+              onOpenManualEntry={() => handleOpenIntakeScreen('manual')}
               onOpenQueue={() => handleOpenIntakeScreen('fila')}
               onBack={() => setIntakeScreen('none')}
               onOpenLegacyScanner={() => handleQuickAction('barcode')}
@@ -1183,13 +1370,19 @@ export default function App() {
                 updateIntakeState((prev) => ({
                   ...prev,
                   listRawText: raw,
-                  listLines: raw ? parseBulkListLines(raw) : [],
+                  listLines: raw
+                    ? parseBulkListLines(raw, undefined, realExistingLibraryIsbns)
+                    : [],
                 }))
               }
-              onLoadSampleList={() => {}}
               onEditListLine={(lineId, newRaw) =>
                 updateIntakeState((prev) => {
-                  const nextLines = updateBulkListLine(prev.listLines, lineId, newRaw);
+                  const nextLines = updateBulkListLine(
+                    prev.listLines,
+                    lineId,
+                    newRaw,
+                    realExistingLibraryIsbns
+                  );
                   return {
                     ...prev,
                     listLines: nextLines,
@@ -1199,7 +1392,11 @@ export default function App() {
               }
               onRemoveListLine={(lineId) =>
                 updateIntakeState((prev) => {
-                  const nextLines = removeBulkListLine(prev.listLines, lineId);
+                  const nextLines = removeBulkListLine(
+                    prev.listLines,
+                    lineId,
+                    realExistingLibraryIsbns
+                  );
                   return {
                     ...prev,
                     listLines: nextLines,
@@ -1207,9 +1404,24 @@ export default function App() {
                   };
                 })
               }
-              onSendListToQueue={() =>
-                updateIntakeState((prev) => sendBulkListToQueue(prev))
-              }
+              onSendListToQueue={() => {
+                let newlyQueued: IntakeQueueItem[] = [];
+                updateIntakeState((prev) => {
+                  const prevIds = new Set(prev.queue.map((i) => i.id));
+                  const next = sendBulkListToQueue(prev, {
+                    baseCountsByLocation: realBaseCountsByLocation,
+                    existingLibraryIsbns: realExistingLibraryIsbns,
+                    disableMockCatalog: true,
+                  });
+                  newlyQueued = next.queue.filter(
+                    (i) => !prevIds.has(i.id) && i.lookupStatus === 'loading'
+                  );
+                  return next;
+                });
+                if (newlyQueued.length > 0) {
+                  triggerAsyncLookups(newlyQueued);
+                }
+              }}
               onAddPhotoFiles={(files) =>
                 updateIntakeState((prev) => {
                   const loc = formatLocationCode(
@@ -1238,11 +1450,15 @@ export default function App() {
                   };
                 })
               }
-              onLoadSamplePhotos={() => {}}
               onFixPhotoCode={(itemId, rawCode) =>
                 updateIntakeState((prev) => ({
                   ...prev,
-                  photoItems: fixPhotoBatchItemCode(prev.photoItems, itemId, rawCode),
+                  photoItems: fixPhotoBatchItemCode(
+                    prev.photoItems,
+                    itemId,
+                    rawCode,
+                    realExistingLibraryIsbns
+                  ),
                 }))
               }
               onReplacePhotoFile={(itemId, fileName, previewUrl) =>
@@ -1264,21 +1480,45 @@ export default function App() {
                     .map((p, idx) => ({ ...p, order: idx + 1 })),
                 }))
               }
-              onSendPhotosToQueue={() =>
-                updateIntakeState((prev) => sendPhotosToQueue(prev))
-              }
-              onAddPhotoPlusOne={(payload) =>
+              onSendPhotosToQueue={() => {
+                let newlyQueued: IntakeQueueItem[] = [];
+                updateIntakeState((prev) => {
+                  const prevIds = new Set(prev.queue.map((i) => i.id));
+                  const next = sendPhotosToQueue(prev, {
+                    existingLibraryIsbns: realExistingLibraryIsbns,
+                    disableMockCatalog: true,
+                  });
+                  newlyQueued = next.queue.filter(
+                    (i) => !prevIds.has(i.id) && i.lookupStatus === 'loading'
+                  );
+                  return next;
+                });
+                if (newlyQueued.length > 0) {
+                  triggerAsyncLookups(newlyQueued);
+                }
+              }}
+              onAddPhotoPlusOne={(payload) => {
+                let newlyQueued: IntakeQueueItem[] = [];
                 updateIntakeState((prev) => {
                   if (payload.rawCode) {
-                    return {
+                    const prevIds = new Set(prev.queue.map((i) => i.id));
+                    const next = {
                       ...appendScannedCode(
                         prev,
                         payload.rawCode,
                         'foto_mais_um',
-                        Boolean(payload.isTestSample)
+                        Boolean(payload.isTestSample),
+                        {
+                          existingLibraryIsbns: realExistingLibraryIsbns,
+                          disableMockCatalog: true,
+                        }
                       ),
                       photoPlusOneCount: prev.photoPlusOneCount + 1,
                     };
+                    newlyQueued = next.queue.filter(
+                      (i) => !prevIds.has(i.id) && i.lookupStatus === 'loading'
+                    );
+                    return next;
                   }
                   const loc = formatLocationCode(
                     prev.defaults.bookcaseCode,
@@ -1320,8 +1560,11 @@ export default function App() {
                     nextOrder: prev.nextOrder + 1,
                     photoPlusOneCount: prev.photoPlusOneCount + 1,
                   };
-                })
-              }
+                });
+                if (newlyQueued.length > 0) {
+                  triggerAsyncLookups(newlyQueued);
+                }
+              }}
               onOpenReader={() => handleOpenIntakeScreen('leitor')}
               onOpenQueue={() => handleOpenIntakeScreen('fila')}
               onBack={() => setIntakeScreen('none')}
@@ -1333,6 +1576,7 @@ export default function App() {
             <IntakeQueueReviewView
               queue={intakeState.queue}
               activeFilter={intakeState.queueFilter}
+              realExistingIsbns={realExistingLibraryIsbns}
               onChangeFilter={(queueFilter) =>
                 updateIntakeState((prev) => ({ ...prev, queueFilter }))
               }
@@ -1366,6 +1610,7 @@ export default function App() {
               }
               onCommitReadyToLibrary={handleCommitQueueToLibrary}
               onSaveItemAsPending={handleSaveSingleQueueItemAsPending}
+              onRetryFailedLookups={handleRetryFailedLookups}
               onClearQueue={() =>
                 updateIntakeState((prev) => ({ ...prev, queue: [], nextOrder: 1 }))
               }
@@ -1435,6 +1680,7 @@ export default function App() {
               initialShelfId={shelfFocus?.shelfId}
               onSelectBook={(b) => setSelectedBookId(b.id)}
               onRelocateBooks={lib.relocateBooks}
+              onReorderShelfBook={lib.reorderShelfBook}
               onOpenRelocateModal={(ids) => openRelocateWithIds(ids)}
               onOpenReaderForShelf={handleOpenReaderForShelf}
             />
@@ -1498,7 +1744,12 @@ export default function App() {
             <PendingView
               analytics={lib.analytics}
               authorsById={lib.authorsById}
+              bookcases={lib.state.bookcases}
               onSelectBook={(b) => setSelectedBookId(b.id)}
+              onEditBook={(b) => {
+                setBookFormInitial({ book: b });
+                setBookFormOpen(true);
+              }}
               onPatchBook={lib.patchBook}
               onOpenRelocate={(ids) => openRelocateWithIds(ids)}
               onNavigate={(v) => handleNavigate(v)}
@@ -1526,6 +1777,10 @@ export default function App() {
               schemaBackups={lib.state.schemaBackups ?? []}
               saveRevision={lib.state.revision}
               updatedAt={lib.state.updatedAt}
+              saveError={lib.saveError}
+              storageDiagnostics={lib.storageDiagnostics}
+              onRefreshStorageDiagnostics={lib.refreshStorageDiagnostics}
+              onClearIsbnCache={lib.clearLookupCache}
               legacyContentsSummary={lib.legacyContentsSummary}
               onUpdateSettings={lib.updateSettings}
               onUpdateBookcase={lib.updateBookcase}

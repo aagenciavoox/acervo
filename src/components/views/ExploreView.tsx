@@ -10,6 +10,7 @@ import {
   Plus,
   RotateCcw,
   Search,
+  Tag,
   Trash2,
   X,
 } from 'lucide-react';
@@ -40,7 +41,7 @@ import {
 } from '../../lib/explore';
 import { BookCover } from '../BookCover';
 
-export type ExploreTab = 'conexoes' | 'caminhos' | 'arco';
+export type ExploreTab = 'conexoes' | 'tags' | 'caminhos' | 'arco';
 
 interface ExploreViewProps {
   books: Book[];
@@ -128,6 +129,10 @@ export function ExploreView({
   const [seedSearch, setSeedSearch] = useState('');
   const [axis, setAxis] = useState<ConnectionAxis>('todos');
 
+  // Tag Map state
+  const [tagSearch, setTagSearch] = useState('');
+  const [selectedTagKey, setSelectedTagKey] = useState<string | null>(null);
+
   // Tab 2: Discovery paths filters
   const [pathStatus, setPathStatus] = useState<ReadingStatus | 'todos'>('todos');
   const [pathGenre, setPathGenre] = useState('');
@@ -195,6 +200,106 @@ export function ExploreView({
     if (!seedBook) return [];
     return computeBookConnections(seedBook, books, authorsById, seriesById, axis, 24);
   }, [authorsById, axis, books, seedBook, seriesById]);
+
+  const tagMap = useMemo(() => {
+    const nodes = new Map<
+      string,
+      {
+        key: string;
+        label: string;
+        kind: 'tema' | 'genero';
+        books: Book[];
+        related: Map<string, { key: string; label: string; count: number }>;
+      }
+    >();
+
+    for (const book of books) {
+      const bookTags: Array<{ key: string; label: string; kind: 'tema' | 'genero' }> = [];
+      const seenForBook = new Set<string>();
+
+      for (const theme of book.themes) {
+        const clean = theme.trim();
+        if (!clean) continue;
+        const key = normalizeText(clean);
+        if (!key || seenForBook.has(key)) continue;
+        seenForBook.add(key);
+        bookTags.push({ key, label: clean, kind: 'tema' });
+      }
+      if (book.genre.trim()) {
+        const clean = book.genre.trim();
+        const key = normalizeText(clean);
+        if (key && !seenForBook.has(key)) {
+          seenForBook.add(key);
+          bookTags.push({ key, label: clean, kind: 'genero' });
+        }
+      }
+      if (book.subgenre?.trim()) {
+        const clean = book.subgenre.trim();
+        const key = normalizeText(clean);
+        if (key && !seenForBook.has(key)) {
+          seenForBook.add(key);
+          bookTags.push({ key, label: clean, kind: 'tema' });
+        }
+      }
+
+      for (const entry of bookTags) {
+        let node = nodes.get(entry.key);
+        if (!node) {
+          node = {
+            key: entry.key,
+            label: entry.label,
+            kind: entry.kind,
+            books: [],
+            related: new Map(),
+          };
+          nodes.set(entry.key, node);
+        }
+        node.books.push(book);
+      }
+
+      for (let i = 0; i < bookTags.length; i += 1) {
+        for (let j = 0; j < bookTags.length; j += 1) {
+          if (i === j) continue;
+          const a = nodes.get(bookTags[i].key);
+          const b = bookTags[j];
+          if (!a) continue;
+          const prev = a.related.get(b.key);
+          if (prev) {
+            prev.count += 1;
+          } else {
+            a.related.set(b.key, { key: b.key, label: b.label, count: 1 });
+          }
+        }
+      }
+    }
+
+    return Array.from(nodes.values())
+      .map((n) => ({
+        key: n.key,
+        label: n.label,
+        kind: n.kind,
+        books: n.books,
+        count: n.books.length,
+        related: Array.from(n.related.values()).sort(
+          (a, b) => b.count - a.count || a.label.localeCompare(b.label, 'pt-BR')
+        ),
+      }))
+      .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label, 'pt-BR'));
+  }, [books]);
+
+  const filteredTags = useMemo(() => {
+    const q = normalizeText(tagSearch);
+    if (!q) return tagMap;
+    return tagMap.filter((t) => normalizeText(t.label).includes(q));
+  }, [tagMap, tagSearch]);
+
+  const activeTagNode = useMemo(() => {
+    if (selectedTagKey) {
+      const exact = tagMap.find((t) => t.key === selectedTagKey);
+      if (exact) return exact;
+    }
+    return filteredTags[0] ?? tagMap[0] ?? null;
+  }, [filteredTags, selectedTagKey, tagMap]);
 
   const discoveryPaths = useMemo(
     () =>
@@ -300,11 +405,12 @@ export function ExploreView({
         <div
           role="tablist"
           aria-label="Modos de exploração"
-          className="inline-flex items-center gap-1 p-1 rounded-[6px] border border-[#e3e6ea] dark:border-[#2a3441] bg-[#f1f3f5] dark:bg-[#1c2430] self-start sm:self-auto"
+          className="inline-flex flex-wrap items-center gap-1 p-1 rounded-[6px] border border-[#e3e6ea] dark:border-[#2a3441] bg-[#f1f3f5] dark:bg-[#1c2430] self-start sm:self-auto"
         >
           {(
             [
               { id: 'conexoes', label: 'Conexões', icon: GitBranch },
+              { id: 'tags', label: 'Mapa de tags', icon: Tag },
               { id: 'caminhos', label: 'Caminhos', icon: Compass },
               { id: 'arco', label: 'Sistema ARCO', icon: Layers },
             ] as const
@@ -339,10 +445,163 @@ export function ExploreView({
             Acervo vazio
           </p>
           <p className="text-[13px] text-[#6e7887] dark:text-[#8b98a8] mt-1">
-            Cadastre livros para mapear conexões literárias, descobrir caminhos de leitura e testar categorias do ARCO.
+            Cadastre livros para mapear conexões literárias, explorar o mapa de tags e testar categorias do ARCO.
           </p>
         </div>
       ) : null}
+
+      {/* TAB: MAPA DE TAGS */}
+      {books.length > 0 && tab === 'tags' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+          <section className="lg:col-span-7 border border-[#e3e6ea] dark:border-[#26303d] bg-white dark:bg-[#151b23] rounded-[6px] p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-[15px] font-semibold text-[#121820] dark:text-[#e8edf3]">
+                  Mapa de tags e gêneros ({tagMap.length})
+                </h3>
+                <p className="text-[12px] text-[#6e7887] dark:text-[#8b98a8]">
+                  Derivado automaticamente dos temas, gêneros e subgêneros dos livros cadastrados.
+                </p>
+              </div>
+              <div className="relative w-full sm:w-56">
+                <Search className="w-3.5 h-3.5 text-[#6e7887] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={tagSearch}
+                  onChange={(e) => setTagSearch(e.target.value)}
+                  placeholder="Filtrar tags..."
+                  aria-label="Filtrar tags"
+                  className="w-full h-9 pl-8 pr-3 rounded-[5px] border border-[#e3e6ea] dark:border-[#2a3441] bg-[#f7f8f9] dark:bg-[#0e1217] text-[12.5px] focus:outline-none focus:ring-2 focus:ring-[#1e5641]/30"
+                />
+              </div>
+            </div>
+
+            {filteredTags.length === 0 ? (
+              <p className="text-[13px] text-[#6e7887] dark:text-[#8b98a8] py-8 text-center">
+                {tagMap.length === 0
+                  ? 'Nenhuma tag ou gênero cadastrado ainda. Edite seus livros para adicionar temas e gêneros.'
+                  : 'Nenhuma tag corresponde ao filtro digitado.'}
+              </p>
+            ) : (
+              <div className="flex flex-wrap gap-2">
+                {filteredTags.map((node) => {
+                  const active = activeTagNode?.key === node.key;
+                  return (
+                    <button
+                      key={node.key}
+                      type="button"
+                      onClick={() => setSelectedTagKey(node.key)}
+                      className={`px-3 py-1.5 rounded-[5px] border text-[12.5px] inline-flex items-center gap-1.5 transition-colors ${
+                        active
+                          ? 'border-[#1e5641] bg-[#eaf2ee] dark:bg-[#1e5641]/25 text-[#1e5641] dark:text-[#6fd1a6] font-semibold'
+                          : 'border-[#e3e6ea] dark:border-[#2a3441] bg-[#f7f8f9] dark:bg-[#0e1217] text-[#121820] dark:text-[#e8edf3] hover:border-[#1e5641]/60'
+                      }`}
+                    >
+                      <span>{node.label}</span>
+                      <span className="font-mono-num text-[11px] opacity-75">({node.count})</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          <section className="lg:col-span-5 border border-[#e3e6ea] dark:border-[#26303d] bg-white dark:bg-[#151b23] rounded-[6px] p-5 space-y-4">
+            {activeTagNode ? (
+              <>
+                <div className="flex flex-wrap items-start justify-between gap-2 pb-3 border-b border-[#eef0f3] dark:border-[#222b36]">
+                  <div>
+                    <div className="text-[11px] uppercase tracking-[0.06em] text-[#6e7887] dark:text-[#8b98a8]">
+                      {activeTagNode.kind === 'genero' ? 'Gênero' : 'Tag temática'}
+                    </div>
+                    <h3 className="font-display text-[21px] font-semibold text-[#121820] dark:text-[#e8edf3]">
+                      {activeTagNode.label}
+                    </h3>
+                    <div className="text-[12px] text-[#6e7887] dark:text-[#8b98a8] tabular-nums">
+                      {activeTagNode.count} livro(s) conectado(s)
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onNavigateLibrary(
+                        activeTagNode.kind === 'genero'
+                          ? { genre: activeTagNode.label }
+                          : { query: activeTagNode.label }
+                      )
+                    }
+                    className="inline-flex items-center gap-1 text-[12px] font-medium text-[#1e5641] dark:text-[#6fd1a6] hover:underline whitespace-nowrap"
+                  >
+                    Ver na biblioteca
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                {activeTagNode.related.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="text-[11.5px] font-medium text-[#6e7887] dark:text-[#8b98a8]">
+                      Tags conectadas (coocorrência)
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {activeTagNode.related.slice(0, 10).map((rel) => (
+                        <button
+                          key={rel.key}
+                          type="button"
+                          onClick={() => setSelectedTagKey(rel.key)}
+                          className="px-2.5 py-1 rounded-[4px] border border-[#e3e6ea] dark:border-[#2a3441] text-[12px] text-[#4e5968] dark:text-[#a7b1bf] hover:text-[#1e5641] dark:hover:text-[#6fd1a6] hover:border-[#1e5641]/50"
+                        >
+                          {rel.label}{' '}
+                          <span className="font-mono-num text-[11px] opacity-75">· {rel.count}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <ul className="divide-y divide-[#eef0f3] dark:divide-[#222b36]">
+                  {activeTagNode.books.map((book) => (
+                    <li key={book.id} className="py-2.5 flex items-center justify-between gap-3">
+                      <button
+                        type="button"
+                        onClick={() => onSelectBook(book)}
+                        className="flex items-center gap-3 text-left min-w-0 group"
+                      >
+                        <BookCover
+                          book={book}
+                          authorName={getAuthorNames(book, authorsById)}
+                          size="xs"
+                        />
+                        <div className="min-w-0">
+                          <div className="text-[13px] font-semibold text-[#121820] dark:text-[#e8edf3] group-hover:text-[#1e5641] dark:group-hover:text-[#6fd1a6] truncate">
+                            {book.title}
+                          </div>
+                          <div className="text-[11.5px] text-[#6e7887] dark:text-[#8b98a8] truncate">
+                            {getAuthorNames(book, authorsById)} · {getShelfLocationLabel(book, bookcases)}
+                          </div>
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSeedBookId(book.id);
+                          setTab('conexoes');
+                        }}
+                        className="text-[11.5px] font-medium text-[#1e5641] dark:text-[#6fd1a6] hover:underline whitespace-nowrap shrink-0"
+                      >
+                        Conexões
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            ) : (
+              <p className="text-[13px] text-[#6e7887] dark:text-[#8b98a8] py-8 text-center">
+                Selecione uma tag ao lado para ver conexões e livros relacionados.
+              </p>
+            )}
+          </section>
+        </div>
+      )}
 
       {/* TAB 1: CONEXÕES LITERÁRIAS */}
       {books.length > 0 && tab === 'conexoes' && (

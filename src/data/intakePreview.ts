@@ -62,6 +62,7 @@ export type ScanEventKind =
   | 'livro_consulta'
   | 'livro_duplicado'
   | 'endereco_invalido'
+  | 'ean_nao_bibliografico'
   | 'aguardando_prateleira'
   | 'erro';
 
@@ -78,12 +79,40 @@ export interface ScanEventEntry {
 
 export interface AsyncLookupUpdate {
   title: string;
+  subtitle?: string;
   authorName: string;
+  translators?: string[];
+  illustrators?: string[];
   publisher?: string;
+  imprint?: string;
   publicationYear?: number | null;
+  editionNumber?: string;
+  language?: string;
   pages?: number;
+  genre?: string;
+  subjects?: string[];
+  seriesName?: string;
+  seriesVolume?: number | null;
+  synopsis?: string;
+  format?: 'impresso' | 'ebook' | 'audiolivro' | 'box' | 'outro';
   coverUrl?: string | null;
   source?: string;
+  fieldProvenance?: Record<string, { source: string; sourceLabel: string; fetchedAt: string }>;
+  conflicts?: Array<{
+    field: string;
+    fieldLabel: string;
+    chosenValue: string;
+    chosenSource: string;
+    chosenSourceLabel: string;
+    alternatives: Array<{ value: string; source: string; sourceLabel: string; note?: string }>;
+  }>;
+  coverCandidates?: Array<{
+    url: string;
+    source: string;
+    sourceLabel: string;
+    validated?: boolean;
+    validationStatus?: 'valid' | 'rejected' | 'unverified';
+  }>;
 }
 
 export interface ManualFormState {
@@ -144,12 +173,23 @@ export interface IntakeQueueItem {
   code: string; // Normalized string preserving leading zeros; "" when no ISBN
   publicationKind: PublicationKind;
   title: string;
+  subtitle?: string;
   issueNumber?: string;
   author: string;
+  translators?: string[];
+  illustrators?: string[];
   publisher?: string;
+  imprint?: string;
+  editionNumber?: string;
   year?: string;
   pages?: string;
   language?: string;
+  genre?: string;
+  subjects?: string[];
+  seriesName?: string;
+  seriesVolume?: number | null;
+  synopsis?: string;
+  format?: 'impresso' | 'ebook' | 'audiolivro' | 'box' | 'outro';
   notes?: string;
   coverUrl?: string | null;
   coverTone?: string;
@@ -167,8 +207,14 @@ export interface IntakeQueueItem {
   errorReason?: string;
   createdAtLabel: string;
   isTestCode?: boolean;
-  lookupStatus?: 'idle' | 'loading' | 'found' | 'not_found';
+  lookupStatus?: 'idle' | 'loading' | 'found' | 'not_found' | 'service_unavailable';
   lookupSource?: string;
+  lookupError?: string;
+  lookupAttempts?: number;
+  fieldProvenance?: Record<string, { source: string; sourceLabel: string; fetchedAt: string }>;
+  conflicts?: AsyncLookupUpdate['conflicts'];
+  coverCandidates?: AsyncLookupUpdate['coverCandidates'];
+  manuallyEditedFields?: Array<'title' | 'author' | 'publisher' | 'year' | 'pages' | 'coverUrl'>;
   simulationResult?: 'cadastrado' | 'outro_exemplar' | 'pulado_duplicado' | 'pendente_sem_ficha' | 'erro';
 }
 
@@ -484,9 +530,33 @@ export function findCatalogRecordByCode(rawCode: string): IntakeCatalogRecord | 
   );
 }
 
+export interface RealLibraryIsbnInfo {
+  title: string;
+  author?: string;
+  locationCode: string;
+  coverUrl?: string | null;
+  coverTone?: string;
+  hasCover?: boolean;
+  publisher?: string;
+  year?: string;
+  pages?: string;
+}
+
+export interface RealLibraryBookSummary {
+  id: string;
+  isbn?: string;
+  title: string;
+  author: string;
+  locationCode: string;
+  coverUrl?: string | null;
+  coverTone?: string;
+  hasCover?: boolean;
+}
+
 export function findManualMatch(
   form: Pick<ManualFormState, 'isbn' | 'title' | 'issueNumber' | 'author'>,
-  existingQueue: IntakeQueueItem[]
+  existingQueue: IntakeQueueItem[],
+  realBooks?: RealLibraryBookSummary[]
 ): {
   title: string;
   issueNumber?: string;
@@ -500,26 +570,47 @@ export function findManualMatch(
   hasCover?: boolean;
 } | null {
   const normIsbn = normalizeBarcodePreservingZeros(form.isbn).toUpperCase();
+  const useRealCatalog = Array.isArray(realBooks);
+
   if (normIsbn && isValidBarcodeFormat(normIsbn)) {
-    const inCatalog = INTAKE_MOCK_CATALOG.find(
-      (c) =>
-        c.inExistingLibrary &&
-        c.isbn &&
-        normalizeBarcodePreservingZeros(c.isbn).toUpperCase() === normIsbn
-    );
-    if (inCatalog) {
-      return {
-        title: inCatalog.title,
-        issueNumber: inCatalog.issueNumber,
-        author: inCatalog.author,
-        isbn: inCatalog.isbn,
-        locationCode: inCatalog.locationCode,
-        source: 'biblioteca',
-        duplicateKind: 'na_biblioteca',
-        coverUrl: inCatalog.coverUrl,
-        coverTone: inCatalog.coverTone,
-        hasCover: inCatalog.hasCover,
-      };
+    if (useRealCatalog) {
+      const inReal = realBooks.find(
+        (b) => b.isbn && normalizeBarcodePreservingZeros(b.isbn).toUpperCase() === normIsbn
+      );
+      if (inReal) {
+        return {
+          title: inReal.title,
+          author: inReal.author,
+          isbn: inReal.isbn ?? normIsbn,
+          locationCode: inReal.locationCode,
+          source: 'biblioteca',
+          duplicateKind: 'na_biblioteca',
+          coverUrl: inReal.coverUrl,
+          coverTone: inReal.coverTone,
+          hasCover: inReal.hasCover,
+        };
+      }
+    } else {
+      const inCatalog = INTAKE_MOCK_CATALOG.find(
+        (c) =>
+          c.inExistingLibrary &&
+          c.isbn &&
+          normalizeBarcodePreservingZeros(c.isbn).toUpperCase() === normIsbn
+      );
+      if (inCatalog) {
+        return {
+          title: inCatalog.title,
+          issueNumber: inCatalog.issueNumber,
+          author: inCatalog.author,
+          isbn: inCatalog.isbn,
+          locationCode: inCatalog.locationCode,
+          source: 'biblioteca',
+          duplicateKind: 'na_biblioteca',
+          coverUrl: inCatalog.coverUrl,
+          coverTone: inCatalog.coverTone,
+          hasCover: inCatalog.hasCover,
+        };
+      }
     }
 
     const inQueue = existingQueue.find(
@@ -544,30 +635,56 @@ export function findManualMatch(
   const titleKey = normalizeTextKey(form.title);
   if (!titleKey) return null;
   const issueKey = normalizeTextKey(form.issueNumber);
+  const authorKey = normalizeTextKey(form.author);
 
-  const matchInCatalog = INTAKE_MOCK_CATALOG.find((c) => {
-    if (!c.inExistingLibrary) return false;
-    const sameTitle = normalizeTextKey(c.title) === titleKey;
-    if (!sameTitle) return false;
-    if (issueKey || c.issueNumber) {
-      return normalizeTextKey(c.issueNumber ?? '') === issueKey;
+  if (useRealCatalog) {
+    const matchInReal = realBooks.find((b) => {
+      const sameTitle = normalizeTextKey(b.title) === titleKey;
+      if (!sameTitle) return false;
+      if (authorKey && b.author) {
+        return normalizeTextKey(b.author) === authorKey;
+      }
+      return true;
+    });
+
+    if (matchInReal) {
+      return {
+        title: matchInReal.title,
+        author: matchInReal.author,
+        isbn: matchInReal.isbn ?? '',
+        locationCode: matchInReal.locationCode,
+        source: 'biblioteca',
+        duplicateKind: 'na_biblioteca',
+        coverUrl: matchInReal.coverUrl,
+        coverTone: matchInReal.coverTone,
+        hasCover: matchInReal.hasCover,
+      };
     }
-    return true;
-  });
+  } else {
+    const matchInCatalog = INTAKE_MOCK_CATALOG.find((c) => {
+      if (!c.inExistingLibrary) return false;
+      const sameTitle = normalizeTextKey(c.title) === titleKey;
+      if (!sameTitle) return false;
+      if (issueKey || c.issueNumber) {
+        return normalizeTextKey(c.issueNumber ?? '') === issueKey;
+      }
+      return true;
+    });
 
-  if (matchInCatalog) {
-    return {
-      title: matchInCatalog.title,
-      issueNumber: matchInCatalog.issueNumber,
-      author: matchInCatalog.author,
-      isbn: matchInCatalog.isbn,
-      locationCode: matchInCatalog.locationCode,
-      source: 'biblioteca',
-      duplicateKind: 'na_biblioteca',
-      coverUrl: matchInCatalog.coverUrl,
-      coverTone: matchInCatalog.coverTone,
-      hasCover: matchInCatalog.hasCover,
-    };
+    if (matchInCatalog) {
+      return {
+        title: matchInCatalog.title,
+        issueNumber: matchInCatalog.issueNumber,
+        author: matchInCatalog.author,
+        isbn: matchInCatalog.isbn,
+        locationCode: matchInCatalog.locationCode,
+        source: 'biblioteca',
+        duplicateKind: 'na_biblioteca',
+        coverUrl: matchInCatalog.coverUrl,
+        coverTone: matchInCatalog.coverTone,
+        hasCover: matchInCatalog.hasCover,
+      };
+    }
   }
 
   const matchInQueue = existingQueue.find((q) => {
@@ -720,8 +837,8 @@ export function getNextShelfPosition(
 ): number {
   const loc = formatLocationCode(bookcaseCode, shelfNumber);
   const base =
-    baseCountsOverride && Object.prototype.hasOwnProperty.call(baseCountsOverride, loc)
-      ? baseCountsOverride[loc]
+    baseCountsOverride !== undefined
+      ? (baseCountsOverride[loc] ?? 0)
       : (INITIAL_SHELF_BASE_COUNTS[loc] ?? 0);
   // Count unique accepted, pending-fill, or extra-copy placements on this shelf
   const count = queue.filter(
@@ -736,7 +853,11 @@ export function getNextShelfPosition(
 
 export function classifyCodeForQueue(
   rawCode: string,
-  existingQueue: IntakeQueueItem[]
+  existingQueue: IntakeQueueItem[],
+  options?: {
+    existingLibraryIsbns?: Map<string, RealLibraryIsbnInfo>;
+    disableMockCatalog?: boolean;
+  }
 ): {
   code: string;
   status: QueueItemStatus;
@@ -777,8 +898,10 @@ export function classifyCodeForQueue(
     };
   }
 
-  const catalogHit = findCatalogRecordByCode(code);
+  const useMock = !(options?.disableMockCatalog || options?.existingLibraryIsbns);
+  const catalogHit = useMock ? findCatalogRecordByCode(code) : null;
   const normUpper = code.toUpperCase();
+  const realHit = options?.existingLibraryIsbns?.get(normUpper);
 
   const existingInQueue = existingQueue.find(
     (item) => item.code && normalizeBarcodePreservingZeros(item.code).toUpperCase() === normUpper
@@ -789,17 +912,36 @@ export function classifyCodeForQueue(
       code,
       status: 'repetido',
       duplicateKind: 'na_fila',
-      duplicateRefTitle: existingInQueue.title || 'Item sem título',
+      duplicateRefTitle: existingInQueue.title || realHit?.title || 'Item sem título',
       duplicateRefLocation: existingInQueue.locationCode,
-      title: existingInQueue.title || catalogHit?.title || '',
-      author: existingInQueue.author || catalogHit?.author || '',
-      publisher: catalogHit?.publisher,
-      year: catalogHit?.year ? String(catalogHit.year) : undefined,
-      pages: catalogHit?.pages ? String(catalogHit.pages) : undefined,
-      coverUrl: catalogHit?.coverUrl ?? existingInQueue.coverUrl ?? null,
-      coverTone: catalogHit?.coverTone ?? existingInQueue.coverTone ?? '#1e5641',
-      hasCover: catalogHit?.hasCover ?? existingInQueue.hasCover ?? false,
-      publicationKind: catalogHit?.publicationKind ?? 'livro',
+      title: existingInQueue.title || realHit?.title || catalogHit?.title || '',
+      author: existingInQueue.author || realHit?.author || catalogHit?.author || '',
+      publisher: existingInQueue.publisher ?? realHit?.publisher ?? catalogHit?.publisher,
+      year: existingInQueue.year ?? realHit?.year ?? (catalogHit?.year ? String(catalogHit.year) : undefined),
+      pages: existingInQueue.pages ?? realHit?.pages ?? (catalogHit?.pages ? String(catalogHit.pages) : undefined),
+      coverUrl: existingInQueue.coverUrl ?? realHit?.coverUrl ?? catalogHit?.coverUrl ?? null,
+      coverTone: existingInQueue.coverTone ?? realHit?.coverTone ?? catalogHit?.coverTone ?? '#1e5641',
+      hasCover: existingInQueue.hasCover ?? realHit?.hasCover ?? catalogHit?.hasCover ?? false,
+      publicationKind: catalogHit?.publicationKind ?? existingInQueue.publicationKind ?? 'livro',
+    };
+  }
+
+  if (realHit) {
+    return {
+      code,
+      status: 'repetido',
+      duplicateKind: 'na_biblioteca',
+      duplicateRefTitle: realHit.title,
+      duplicateRefLocation: realHit.locationCode,
+      title: realHit.title,
+      author: realHit.author ?? '',
+      publisher: realHit.publisher,
+      year: realHit.year,
+      pages: realHit.pages,
+      coverUrl: realHit.coverUrl ?? null,
+      coverTone: realHit.coverTone ?? '#1e5641',
+      hasCover: Boolean(realHit.hasCover ?? realHit.coverUrl),
+      publicationKind: 'livro',
     };
   }
 
@@ -872,7 +1014,8 @@ export function processSmartScan(
     origin?: QueueOrigin;
     isTestCode?: boolean;
     baseCountsByLocation?: Record<string, number>;
-    existingLibraryIsbns?: Map<string, { title: string; locationCode: string }>;
+    existingLibraryIsbns?: Map<string, RealLibraryIsbnInfo>;
+    disableMockCatalog?: boolean;
   }
 ): SmartScanResult {
   const origin = options?.origin ?? 'leitor_usb';
@@ -958,6 +1101,17 @@ export function processSmartScan(
     return { state: withEvent, sound: 'error', event, queuedItemForLookup: null };
   }
 
+  // 3b) EAN/UPC de produto comercial não bibliográfico (789..., 977..., UPC-A, EAN-8) -> rejeitar antes de consultar livros
+  if (classification.kind === 'ean_nao_bibliografico') {
+    const { state: withEvent, event } = pushEvent(state, {
+      kind: 'ean_nao_bibliografico',
+      code: classification.code,
+      message: `EAN não bibliográfico ignorado: ${classification.code}`,
+      detail: classification.reason,
+    });
+    return { state: withEvent, sound: 'error', event, queuedItemForLookup: null };
+  }
+
   // 4) Bloqueio: se leu apenas uma estante (ex.: E01), aguarda selecionar prateleira antes de cadastrar livros
   if (state.defaults.awaitingShelf && origin === 'leitor_usb') {
     const { state: withEvent, event } = pushEvent(state, {
@@ -973,21 +1127,16 @@ export function processSmartScan(
   // 5) ISBN válido ou código inválido (nunca etiqueta de localização)
   const { bookcaseCode, shelfNumber, status: readingStatus } = state.defaults;
   const locationCode = formatLocationCode(bookcaseCode, shelfNumber);
-  const classified = classifyCodeForQueue(rawCode, state.queue);
+  const classified = classifyCodeForQueue(rawCode, state.queue, {
+    existingLibraryIsbns: options?.existingLibraryIsbns,
+    disableMockCatalog: options?.disableMockCatalog ?? Boolean(options?.existingLibraryIsbns),
+  });
 
-  // Checa também duplicidade contra os livros reais do acervo (se fornecidos)
-  const realHit = classified.code
-    ? options?.existingLibraryIsbns?.get(classified.code.toUpperCase())
-    : undefined;
-  const isRealDuplicate = Boolean(realHit) && classified.status !== 'erro' && classified.status !== 'repetido';
-
-  const finalStatus: QueueItemStatus = isRealDuplicate ? 'repetido' : classified.status;
-  const finalDuplicateKind = isRealDuplicate ? 'na_biblioteca' : classified.duplicateKind;
-  const finalDuplicateRefTitle = realHit ? realHit.title : classified.duplicateRefTitle;
-  const finalDuplicateRefLocation = realHit
-    ? realHit.locationCode
-    : classified.duplicateRefLocation;
-  const finalTitle = realHit && isRealDuplicate ? realHit.title : classified.title;
+  const finalStatus: QueueItemStatus = classified.status;
+  const finalDuplicateKind = classified.duplicateKind;
+  const finalDuplicateRefTitle = classified.duplicateRefTitle;
+  const finalDuplicateRefLocation = classified.duplicateRefLocation;
+  const finalTitle = classified.title;
 
   const positionOnShelf =
     finalStatus === 'erro'
@@ -1001,8 +1150,7 @@ export function processSmartScan(
 
   const shouldLookupAsync =
     classification.kind === 'isbn' &&
-    finalStatus === 'preencher' &&
-    origin === 'leitor_usb';
+    finalStatus === 'preencher';
 
   const newItem: IntakeQueueItem = {
     id: `q-${state.nextOrder}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
@@ -1084,13 +1232,107 @@ export function processSmartScan(
 }
 
 /**
+ * Intercala um livro sem ISBN diretamente na sessão ativa do leitor USB,
+ * preservando a sequência física exata (#01, #02, #03...) na prateleira selecionada.
+ */
+export function appendManualBookToReaderQueue(
+  state: IntakePreviewState,
+  input: {
+    title: string;
+    author?: string;
+    publicationKind?: PublicationKind;
+    issueNumber?: string;
+    notes?: string;
+  },
+  options?: {
+    baseCountsByLocation?: Record<string, number>;
+  }
+): { state: IntakePreviewState; item: IntakeQueueItem | null; error?: string } {
+  const cleanTitle = input.title.trim();
+  if (!cleanTitle) {
+    return { state, item: null, error: 'Informe o título do livro sem ISBN.' };
+  }
+  if (state.defaults.awaitingShelf) {
+    return {
+      state,
+      item: null,
+      error: `Selecione uma prateleira da estante ${state.defaults.bookcaseCode} antes de registrar o livro.`,
+    };
+  }
+
+  const locationCode = formatLocationCode(state.defaults.bookcaseCode, state.defaults.shelfNumber);
+  const positionOnShelf = getNextShelfPosition(
+    state.queue,
+    state.defaults.bookcaseCode,
+    state.defaults.shelfNumber,
+    options?.baseCountsByLocation
+  );
+  const createdAtLabel = nowTimeLabel();
+  const cleanAuthor = (input.author ?? '').trim();
+
+  const newItem: IntakeQueueItem = {
+    id: `q-usb-noisbn-${state.nextOrder}-${Date.now()}`,
+    order: state.nextOrder,
+    origin: 'leitor_usb',
+    rawCode: '',
+    code: '',
+    publicationKind: input.publicationKind ?? 'livro',
+    title: cleanTitle,
+    issueNumber: input.issueNumber?.trim() || undefined,
+    author: cleanAuthor,
+    notes: input.notes?.trim() || undefined,
+    coverUrl: null,
+    coverTone: '#1e5641',
+    hasCover: false,
+    bookcaseCode: state.defaults.bookcaseCode,
+    shelfNumber: state.defaults.shelfNumber,
+    locationCode,
+    positionOnShelf,
+    readingStatus: state.defaults.status,
+    status: 'pronto',
+    duplicateResolution: 'pular',
+    createdAtLabel,
+    isTestCode: false,
+    lookupStatus: 'idle',
+    manuallyEditedFields: ['title', ...(cleanAuthor ? (['author'] as const) : [])],
+  };
+
+  const event: ScanEventEntry = {
+    id: `evt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    kind: 'livro_aceito',
+    code: 'SEM-ISBN',
+    message: `${cleanTitle} registrado sem ISBN`,
+    detail: `${locationCode} · #${String(positionOnShelf).padStart(2, '0')}`,
+    locationCode,
+    positionOnShelf,
+    createdAtLabel,
+  };
+
+  return {
+    state: {
+      ...state,
+      queue: [...state.queue, newItem],
+      nextOrder: state.nextOrder + 1,
+      scanEvents: [event, ...state.scanEvents].slice(0, 40),
+    },
+    item: newItem,
+  };
+}
+
+/**
  * Atualiza os metadados bibliográficos de um item já enfileirado quando a consulta
- * assíncrona termina, SEM alterar sua ordem física, localização ou posição na prateleira.
+ * assíncrona termina, SEM alterar sua ordem física, localização, posição na prateleira
+ * nem sobrescrever dados já editados manualmente.
  */
 export function applyAsyncLookupResult(
   state: IntakePreviewState,
   itemId: string,
-  result: AsyncLookupUpdate | null
+  result: AsyncLookupUpdate | null,
+  outcome?: {
+    status?: 'found' | 'not_found' | 'service_unavailable';
+    error?: string;
+    attempts?: number;
+  }
 ): IntakePreviewState {
   const exists = state.queue.some((item) => item.id === itemId);
   if (!exists) return state;
@@ -1099,26 +1341,120 @@ export function applyAsyncLookupResult(
     ...state,
     queue: state.queue.map((item) => {
       if (item.id !== itemId) return item;
+      const edited = new Set(item.manuallyEditedFields ?? []);
+      const attempts = outcome?.attempts ?? (item.lookupAttempts ?? 0) + 1;
+
       if (!result) {
+        const failureStatus =
+          outcome?.status === 'service_unavailable' ? 'service_unavailable' : 'not_found';
         return {
           ...item,
-          lookupStatus: 'not_found',
+          lookupStatus: failureStatus,
+          lookupError: outcome?.error,
+          lookupAttempts: attempts,
         };
       }
+
+      const nextTitle =
+        edited.has('title') && item.title.trim()
+          ? item.title
+          : item.title.trim() && edited.size > 0
+            ? item.title
+            : result.title || item.title;
+      const nextAuthor =
+        edited.has('author') && item.author.trim()
+          ? item.author
+          : result.authorName || item.author;
+      const nextPublisher =
+        edited.has('publisher') && item.publisher?.trim()
+          ? item.publisher
+          : result.publisher ?? item.publisher;
+      const nextYear =
+        edited.has('year') && item.year?.trim()
+          ? item.year
+          : result.publicationYear != null
+            ? String(result.publicationYear)
+            : item.year;
+      const nextPages =
+        edited.has('pages') && item.pages?.trim()
+          ? item.pages
+          : result.pages
+            ? String(result.pages)
+            : item.pages;
+      const nextCoverUrl =
+        edited.has('coverUrl') && item.coverUrl
+          ? item.coverUrl
+          : result.coverUrl ?? item.coverUrl ?? null;
+
       return {
         ...item,
-        title: result.title || item.title,
-        author: result.authorName || item.author,
-        publisher: result.publisher ?? item.publisher,
-        year: result.publicationYear != null ? String(result.publicationYear) : item.year,
-        pages: result.pages ? String(result.pages) : item.pages,
-        coverUrl: result.coverUrl ?? item.coverUrl ?? null,
-        hasCover: Boolean(result.coverUrl || item.hasCover),
-        status: item.status === 'preencher' ? 'pronto' : item.status,
+        title: nextTitle,
+        subtitle: result.subtitle ?? item.subtitle,
+        author: nextAuthor,
+        translators: result.translators?.length ? result.translators : item.translators,
+        illustrators: result.illustrators?.length ? result.illustrators : item.illustrators,
+        publisher: nextPublisher,
+        imprint: result.imprint ?? item.imprint,
+        editionNumber: result.editionNumber ?? item.editionNumber,
+        year: nextYear,
+        pages: nextPages,
+        language: result.language ?? item.language,
+        genre: result.genre ?? item.genre,
+        subjects: result.subjects?.length ? result.subjects : item.subjects,
+        seriesName: result.seriesName ?? item.seriesName,
+        seriesVolume: result.seriesVolume ?? item.seriesVolume,
+        synopsis: result.synopsis ?? item.synopsis,
+        format: result.format ?? item.format,
+        coverUrl: nextCoverUrl,
+        hasCover: Boolean(nextCoverUrl || item.hasCover),
+        status: item.status === 'preencher' && nextTitle.trim() ? 'pronto' : item.status,
         lookupStatus: 'found',
         lookupSource: result.source,
+        lookupError: undefined,
+        lookupAttempts: attempts,
+        fieldProvenance: result.fieldProvenance ?? item.fieldProvenance,
+        conflicts: result.conflicts ?? item.conflicts,
+        coverCandidates: result.coverCandidates ?? item.coverCandidates,
       };
     }),
+  };
+}
+
+/**
+ * Marca itens com consulta falha (serviço indisponível) ou interrompida para reprocessamento em lote,
+ * preservando ordem física, localização e campos editados manualmente.
+ */
+export function markQueueItemsForRetry(
+  state: IntakePreviewState,
+  itemIds?: string[]
+): { state: IntakePreviewState; itemsToRetry: IntakeQueueItem[] } {
+  const filterSet = itemIds ? new Set(itemIds) : null;
+  const itemsToRetry: IntakeQueueItem[] = [];
+
+  const nextQueue = state.queue.map((item) => {
+    if (!item.code || item.status === 'erro') return item;
+    if (filterSet && !filterSet.has(item.id)) return item;
+    const isRetryable =
+      filterSet !== null
+        ? item.lookupStatus !== 'loading'
+        : item.lookupStatus === 'service_unavailable' ||
+          (item.lookupStatus === 'not_found' && Boolean(item.lookupError));
+    if (!isRetryable) return item;
+    const updated: IntakeQueueItem = {
+      ...item,
+      lookupStatus: 'loading',
+      lookupError: undefined,
+    };
+    itemsToRetry.push(updated);
+    return updated;
+  });
+
+  return {
+    state: {
+      ...state,
+      queue: nextQueue,
+    },
+    itemsToRetry,
   };
 }
 
@@ -1126,7 +1462,12 @@ export function appendScannedCode(
   state: IntakePreviewState,
   rawCode: string,
   origin: QueueOrigin = 'leitor_usb',
-  isTestCode = false
+  isTestCode = false,
+  options?: {
+    baseCountsByLocation?: Record<string, number>;
+    existingLibraryIsbns?: Map<string, RealLibraryIsbnInfo>;
+    disableMockCatalog?: boolean;
+  }
 ): IntakePreviewState {
   // Nunca cadastra uma etiqueta de localização como livro
   const smart = classifyScanInput(rawCode);
@@ -1135,7 +1476,7 @@ export function appendScannedCode(
     smart.kind === 'prateleira' ||
     smart.kind === 'endereco_invalido'
   ) {
-    return processSmartScan(state, rawCode, { origin, isTestCode }).state;
+    return processSmartScan(state, rawCode, { origin, isTestCode, ...options }).state;
   }
 
   const code = normalizeBarcodePreservingZeros(rawCode);
@@ -1143,14 +1484,22 @@ export function appendScannedCode(
 
   const { bookcaseCode, shelfNumber, status: readingStatus } = state.defaults;
   const locationCode = formatLocationCode(bookcaseCode, shelfNumber);
-  const classified = classifyCodeForQueue(rawCode, state.queue);
+  const classified = classifyCodeForQueue(rawCode, state.queue, {
+    existingLibraryIsbns: options?.existingLibraryIsbns,
+    disableMockCatalog: options?.disableMockCatalog ?? Boolean(options?.existingLibraryIsbns),
+  });
   const positionOnShelf =
     classified.status === 'erro'
       ? null
-      : getNextShelfPosition(state.queue, bookcaseCode, shelfNumber);
+      : getNextShelfPosition(state.queue, bookcaseCode, shelfNumber, options?.baseCountsByLocation);
+
+  const shouldLookup =
+    smart.kind === 'isbn' &&
+    classified.status === 'preencher' &&
+    Boolean(options?.disableMockCatalog || options?.existingLibraryIsbns);
 
   const newItem: IntakeQueueItem = {
-    id: `q-${state.nextOrder}-${Date.now()}`,
+    id: `q-${state.nextOrder}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
     order: state.nextOrder,
     origin,
     rawCode,
@@ -1177,7 +1526,7 @@ export function appendScannedCode(
     errorReason: classified.errorReason,
     createdAtLabel: nowTimeLabel(),
     isTestCode,
-    lookupStatus: classified.status === 'pronto' ? 'found' : 'idle',
+    lookupStatus: shouldLookup ? 'loading' : classified.status === 'pronto' ? 'found' : 'idle',
   };
 
   return {
@@ -1201,9 +1550,14 @@ export function undoLastReaderItem(state: IntakePreviewState): IntakePreviewStat
   };
 }
 
-export function parseBulkListLines(rawText: string, existingSentKeys?: Set<string>): BulkListLine[] {
+export function parseBulkListLines(
+  rawText: string,
+  existingSentKeys?: Set<string>,
+  realExistingIsbns?: Map<string, RealLibraryIsbnInfo>
+): BulkListLine[] {
   const rawLines = rawText.split(/\r?\n/);
   const seenAt = new Map<string, number>();
+  const useMock = !realExistingIsbns;
 
   return rawLines.map((raw, idx) => {
     const lineNumber = idx + 1;
@@ -1241,7 +1595,8 @@ export function parseBulkListLines(rawText: string, existingSentKeys?: Set<strin
       };
     }
 
-    const catalogHit = findCatalogRecordByCode(normalized);
+    const realHit = realExistingIsbns?.get(key) ?? null;
+    const catalogHit = useMock ? findCatalogRecordByCode(normalized) : null;
     const firstSeenLine = seenAt.get(key);
     if (firstSeenLine !== undefined) {
       return {
@@ -1250,14 +1605,28 @@ export function parseBulkListLines(rawText: string, existingSentKeys?: Set<strin
         raw,
         normalizedCode: normalized,
         status: 'duplicado_lista',
-        matchedTitle: catalogHit?.title ?? null,
-        matchedAuthor: catalogHit?.author ?? null,
+        matchedTitle: realHit?.title ?? catalogHit?.title ?? null,
+        matchedAuthor: realHit?.author ?? catalogHit?.author ?? null,
         duplicateOfLine: firstSeenLine,
         sentToQueue,
       };
     }
 
     seenAt.set(key, lineNumber);
+
+    if (realHit) {
+      return {
+        id: `bl-${lineNumber}`,
+        lineNumber,
+        raw,
+        normalizedCode: normalized,
+        status: 'duplicado_biblioteca',
+        matchedTitle: realHit.title,
+        matchedAuthor: realHit.author ?? null,
+        duplicateOfLine: null,
+        sentToQueue,
+      };
+    }
 
     if (catalogHit && catalogHit.inExistingLibrary) {
       return {
@@ -1307,10 +1676,11 @@ export function parseBulkListLines(rawText: string, existingSentKeys?: Set<strin
 export function updateBulkListLine(
   lines: BulkListLine[],
   lineId: string,
-  newRawValue: string
+  newRawValue: string,
+  realExistingIsbns?: Map<string, RealLibraryIsbnInfo>
 ): BulkListLine[] {
   const updatedRaw = lines.map((line) => (line.id === lineId ? newRawValue : line.raw)).join('\n');
-  const reparsed = parseBulkListLines(updatedRaw);
+  const reparsed = parseBulkListLines(updatedRaw, undefined, realExistingIsbns);
   return reparsed.map((item, idx) => ({
     ...item,
     id: lines[idx]?.id ?? item.id,
@@ -1318,10 +1688,14 @@ export function updateBulkListLine(
   }));
 }
 
-export function removeBulkListLine(lines: BulkListLine[], lineId: string): BulkListLine[] {
+export function removeBulkListLine(
+  lines: BulkListLine[],
+  lineId: string,
+  realExistingIsbns?: Map<string, RealLibraryIsbnInfo>
+): BulkListLine[] {
   const remaining = lines.filter((line) => line.id !== lineId);
   const updatedRaw = remaining.map((line) => line.raw).join('\n');
-  return parseBulkListLines(updatedRaw).map((item, idx) => ({
+  return parseBulkListLines(updatedRaw, undefined, realExistingIsbns).map((item, idx) => ({
     ...item,
     id: remaining[idx]?.id ?? item.id,
     sentToQueue: Boolean(remaining[idx]?.sentToQueue),
@@ -1344,13 +1718,20 @@ export function getBulkListSummary(lines: BulkListLine[]) {
   };
 }
 
-export function sendBulkListToQueue(state: IntakePreviewState): IntakePreviewState {
+export function sendBulkListToQueue(
+  state: IntakePreviewState,
+  options?: {
+    baseCountsByLocation?: Record<string, number>;
+    existingLibraryIsbns?: Map<string, RealLibraryIsbnInfo>;
+    disableMockCatalog?: boolean;
+  }
+): IntakePreviewState {
   const nonEmpty = state.listLines.filter((line) => line.status !== 'vazio' && !line.sentToQueue);
   if (nonEmpty.length === 0) return state;
 
   let nextState = state;
   for (const line of nonEmpty) {
-    nextState = appendScannedCode(nextState, line.raw, 'lista', false);
+    nextState = appendScannedCode(nextState, line.raw, 'lista', false, options);
   }
 
   return {
@@ -1415,11 +1796,13 @@ export function createSamplePhotoBatch(defaults: IntakeSessionDefaults): PhotoBa
 export function fixPhotoBatchItemCode(
   items: PhotoBatchItem[],
   itemId: string,
-  rawCode: string
+  rawCode: string,
+  realExistingIsbns?: Map<string, RealLibraryIsbnInfo>
 ): PhotoBatchItem[] {
   const code = normalizeBarcodePreservingZeros(rawCode);
   const valid = isValidBarcodeFormat(code);
-  const catalogHit = valid ? findCatalogRecordByCode(code) : null;
+  const realHit = valid && realExistingIsbns ? realExistingIsbns.get(code.toUpperCase()) ?? null : null;
+  const catalogHit = valid && !realExistingIsbns ? findCatalogRecordByCode(code) : null;
 
   return items.map((item) => {
     if (item.id !== itemId) return item;
@@ -1448,10 +1831,22 @@ export function fixPhotoBatchItemCode(
         ...item,
         code,
         status: 'repetido',
-        title: catalogHit?.title ?? 'Código repetido no lote',
-        author: catalogHit?.author ?? null,
+        title: realHit?.title ?? catalogHit?.title ?? 'Código repetido no lote',
+        author: realHit?.author ?? catalogHit?.author ?? null,
         duplicateKind: 'na_fila',
         sourceNote: 'Corrigido manualmente · repetido no lote',
+      };
+    }
+
+    if (realHit) {
+      return {
+        ...item,
+        code,
+        status: 'repetido',
+        title: realHit.title,
+        author: realHit.author ?? null,
+        duplicateKind: 'na_biblioteca',
+        sourceNote: 'Corrigido manualmente · já existe na biblioteca',
       };
     }
 
@@ -1471,7 +1866,7 @@ export function fixPhotoBatchItemCode(
       ...item,
       code,
       status: 'encontrado',
-      title: catalogHit?.title ?? 'ISBN válido (preencher ficha na fila)',
+      title: catalogHit?.title ?? 'ISBN válido (consulta automática ao enviar para a fila)',
       author: catalogHit?.author ?? null,
       duplicateKind: undefined,
       sourceNote: 'Corrigido manualmente',
@@ -1492,28 +1887,41 @@ export function replacePhotoBatchItemFile(
           fileName,
           previewUrl,
           status: item.code && isValidBarcodeFormat(item.code) ? item.status : 'ilegivel',
-          sourceNote: 'Foto substituída localmente (sem envio nem leitura automática)',
+          sourceNote: 'Foto substituída localmente',
           isTestSample: false,
         }
       : item
   );
 }
 
-export function sendPhotosToQueue(state: IntakePreviewState): IntakePreviewState {
+export function sendPhotosToQueue(
+  state: IntakePreviewState,
+  options?: {
+    baseCountsByLocation?: Record<string, number>;
+    existingLibraryIsbns?: Map<string, RealLibraryIsbnInfo>;
+    disableMockCatalog?: boolean;
+  }
+): IntakePreviewState {
   const unsent = state.photoItems.filter((p) => !p.sentToQueue);
   if (unsent.length === 0) return state;
 
   let nextState = state;
   for (const photo of unsent) {
     if (photo.code) {
-      nextState = appendScannedCode(nextState, photo.code, 'varias_fotos', photo.isTestSample);
+      nextState = appendScannedCode(
+        nextState,
+        photo.code,
+        'varias_fotos',
+        photo.isTestSample,
+        options
+      );
     } else {
       const locationCode = formatLocationCode(
         nextState.defaults.bookcaseCode,
         nextState.defaults.shelfNumber
       );
       const errItem: IntakeQueueItem = {
-        id: `q-${nextState.nextOrder}-${Date.now()}`,
+        id: `q-${nextState.nextOrder}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
         order: nextState.nextOrder,
         origin: 'varias_fotos',
         rawCode: '',

@@ -438,6 +438,7 @@ export function materializeBooksFromEntities(entities: {
       finishedAt: reading?.finishedAt ?? null,
       bookcaseId: copy.bookcaseId ?? null,
       shelfId: copy.shelfId ?? null,
+      shelfPosition: copy.shelfPosition ?? null,
       coverUrl: edition.coverUrl ?? null,
       coverTone: edition.coverTone || '#2c4a3e',
       hasCover: edition.hasCover,

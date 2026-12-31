@@ -207,6 +207,8 @@ export interface Edition {
   coverTone: string;
   hasCover: boolean;
   barcode?: string;
+  /** Origem e data de preenchimento por campo bibliográfico (proveniência multi-API) */
+  fieldProvenance?: Record<string, { source: string; sourceLabel: string; fetchedAt: string }>;
 }
 
 export interface Copy {
@@ -298,6 +300,7 @@ export interface Book {
   finishedAt?: string | null; // YYYY-MM-DD
   bookcaseId?: string | null;
   shelfId?: string | null;
+  shelfPosition?: number | null;
   coverUrl?: string | null;
   coverTone: string; // hex color for cloth-bound fallback cover
   hasCover: boolean; // explicit flag to track missing covers cleanly

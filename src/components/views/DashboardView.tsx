@@ -228,25 +228,25 @@ export function DashboardView({
   const pendingReasons = useMemo(
     () => [
       {
-        id: 'sem_localizacao' as const,
-        label: 'Sem localização física',
-        description: 'Exemplares ainda sem estante ou prateleira definida.',
-        count: analytics.pending.missingLocation.length,
-        filterPreset: { flag: 'sem_localizacao' as const },
+        id: 'correcoes' as const,
+        label: 'Correções necessárias',
+        description: 'Sem localização física, sem título ou aguardando revisão.',
+        count: analytics.pending.mandatoryCount,
+        isOptional: false,
       },
       {
-        id: 'sem_capa' as const,
-        label: 'Sem capa',
-        description: 'Cadastros aguardando foto ou busca de capa.',
-        count: analytics.pending.missingCover.length,
-        filterPreset: { flag: 'sem_capa' as const },
+        id: 'bibliografico' as const,
+        label: 'Dados bibliográficos incompletos',
+        description: 'Gênero, autor, editora, ano ou páginas por completar.',
+        count: analytics.pending.bibliographicCount,
+        isOptional: false,
       },
       {
-        id: 'revisao' as const,
-        label: 'Aguardando revisão',
-        description: 'ISBNs não encontrados ou cadastros incompletos.',
-        count: analytics.pending.awaitingReview.length,
-        filterPreset: { flag: 'revisao' as const },
+        id: 'opcional' as const,
+        label: 'Sugestões opcionais',
+        description: 'Capa, medidas físicas, biografia e diversidade (não obrigatórias).',
+        count: analytics.pending.optionalCount,
+        isOptional: true,
       },
     ],
     [analytics.pending]
@@ -386,7 +386,7 @@ export function DashboardView({
                     Pendências
                   </h3>
                   <p className="text-[12px] text-[#6e7887] dark:text-[#8b98a8] mt-0.5 tabular-nums">
-                    {analytics.pending.totalPendingItems} item(ns) aguardando ajuste
+                    {analytics.pending.mandatoryCount} correção(ões) obrigatória(s)
                   </p>
                 </div>
                 <button
@@ -404,7 +404,7 @@ export function DashboardView({
                   <li key={reason.id}>
                     <button
                       type="button"
-                      onClick={() => onNavigate('biblioteca', reason.filterPreset)}
+                      onClick={() => onNavigate('pendencias')}
                       className="w-full py-2.5 -mx-2 px-2 rounded-[5px] flex items-center justify-between gap-3 text-left hover:bg-[#f7f8f9] dark:hover:bg-[#1c2430] transition-colors group"
                     >
                       <div className="min-w-0">
@@ -417,9 +417,11 @@ export function DashboardView({
                       </div>
                       <span
                         className={`font-mono-num text-[14px] font-semibold shrink-0 ${
-                          reason.count > 0
-                            ? 'text-[#8b2635] dark:text-[#f08b97]'
-                            : 'text-[#1e5641] dark:text-[#6fd1a6]'
+                          reason.count === 0
+                            ? 'text-[#1e5641] dark:text-[#6fd1a6]'
+                            : reason.isOptional
+                              ? 'text-[#4e5968] dark:text-[#a7b1bf]'
+                              : 'text-[#8b2635] dark:text-[#f08b97]'
                         }`}
                       >
                         {reason.count}
@@ -431,7 +433,7 @@ export function DashboardView({
             </div>
 
             <div className="pt-2.5 border-t border-[#eef0f3] dark:border-[#222b36] text-[12px] text-[#6e7887] dark:text-[#8b98a8]">
-              Sem classificação: {analytics.pending.missingClassification.length} · Autores incompletos: {analytics.pending.incompleteAuthors.length}
+              Sem localização: {analytics.pending.missingLocation.length} · Aguardando revisão: {analytics.pending.awaitingReview.length}
             </div>
           </section>
         );

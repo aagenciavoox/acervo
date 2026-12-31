@@ -79,8 +79,12 @@ interface BarcodeScannerModalProps {
 
 const SOURCE_LABELS: Record<BookLookupResult['source'], string> = {
   local: 'Catálogo local',
+  bookinfo: 'Bookinfo Metadados',
+  brasil_api: 'BrasilAPI',
   google_books: 'Google Books',
+  isbnlab: 'ISBNLab',
   open_library: 'Open Library',
+  cache: 'Cache local',
 };
 
 export function BarcodeScannerModal({

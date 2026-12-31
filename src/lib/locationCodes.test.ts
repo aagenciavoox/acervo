@@ -116,10 +116,21 @@ test('handles lowercase, whitespace and preserves leading zeros and hyphens with
   assert.equal(spaced.code, 'E10-P01');
   assert.equal(spaced.temaImpresso, 'Gibis da Turma da Mônica');
 
-  const leadingZeroIsbn = classifyScanInput('0012345678905');
+  const leadingZeroIsbn = classifyScanInput('0141036141');
   assert.equal(leadingZeroIsbn.kind, 'isbn');
-  assert.equal(leadingZeroIsbn.isbn, '0012345678905');
+  assert.equal(leadingZeroIsbn.isbn, '0141036141');
+  assert.equal(leadingZeroIsbn.format, 'isbn10');
   assert.equal(leadingZeroIsbn.checksumValid, true);
+  assert.equal(leadingZeroIsbn.isbn13, '9780141036144');
+
+  const nonBookEan = classifyScanInput('7891000100103');
+  assert.equal(nonBookEan.kind, 'ean_nao_bibliografico');
+  assert.equal(nonBookEan.code, '7891000100103');
+
+  const leadingZeroRetailEan = classifyScanInput('0012345678905');
+  assert.equal(leadingZeroRetailEan.kind, 'ean_nao_bibliografico');
+  assert.equal(leadingZeroRetailEan.code, '0012345678905');
+  assert.equal(leadingZeroRetailEan.checksumValid, true);
 });
 
 test('rejects invalid location codes and never classifies them as ISBN or books', () => {
@@ -204,11 +215,11 @@ test('continuous USB workflow preserves physical order, awaits shelf after bookc
   assert.equal(state.queue[1].positionOnShelf, 2);
   assert.equal(state.queue[1].order, 2);
 
-  // 5) Trocar para E01-P02 diretamente e cadastrar livro 3 -> posição 01 em P02
+  // 5) Trocar para E01-P02 diretamente e cadastrar livro 3 (ISBN-10 com zero à esquerda) -> posição 01 em P02
   res = processSmartScan(state, 'E01-P02');
   state = res.state;
   assert.equal(state.defaults.shelfNumber, 2);
-  res = processSmartScan(state, '0012345678905');
+  res = processSmartScan(state, '0141036141');
   state = res.state;
   assert.equal(state.queue[2].locationCode, 'E01-P02');
   assert.equal(state.queue[2].positionOnShelf, 1);

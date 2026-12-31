@@ -290,95 +290,115 @@ export function AuthorsView({ authors, books, onSaveAuthor, onNavigate }: Author
         </div>
       </div>
 
-      <div className="border border-[#e3e6ea] dark:border-[#26303d] bg-[#ffffff] dark:bg-[#151b23] rounded-[6px] overflow-x-auto">
-        <table className="w-full text-left border-collapse min-w-[820px]">
-          <thead>
-            <tr className="border-b border-[#e3e6ea] dark:border-[#26303d] text-[12px] text-[#6e7887] dark:text-[#8b98a8] font-medium">
-              <th className="py-2.5 pl-4 pr-3">Autor</th>
-              <th className="py-2.5 px-3">Identidade de gênero</th>
-              <th className="py-2.5 px-3">Identidade racial/étnica</th>
-              <th className="py-2.5 px-3">Nacionalidades / Continente</th>
-              <th className="py-2.5 px-3">Idiomas</th>
-              <th className="py-2.5 px-3 text-right">Possuídos / Lidos</th>
-              <th className="py-2.5 pl-3 pr-4 text-right">Ação</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-[#eef0f3] dark:divide-[#222b36] text-[13px]">
-            {filtered.map((author) => {
-              const st = statsByAuthor.get(author.id) ?? { owned: 0, read: 0 };
-              const incomplete = isAuthorIncomplete(author);
-              const gendersLabel =
-                author.genderIdentities && author.genderIdentities.length > 0
-                  ? author.genderIdentities.map((g) => GENDER_LABELS[g]).join(', ')
-                  : GENDER_LABELS[author.gender];
-              const ethnicsLabel =
-                author.ethnicIdentities && author.ethnicIdentities.length > 0
-                  ? author.ethnicIdentities.map((e) => ETHNIC_LABELS[e]).join(', ')
-                  : ETHNIC_LABELS[author.ethnicIdentity];
-              const natsLabel =
-                author.nationalities && author.nationalities.length > 0
-                  ? author.nationalities.join(', ')
-                  : author.nationality;
-              const langsLabel =
-                author.writingLanguages && author.writingLanguages.length > 0
-                  ? author.writingLanguages.join(', ')
-                  : author.originalLanguage;
-
-              return (
-                <tr key={author.id} className="hover:bg-[#f7f8f9] dark:hover:bg-[#1c2430]">
-                  <td className="py-2.5 pl-4 pr-3">
-                    <button
-                      type="button"
-                      onClick={() => onNavigate('biblioteca', { authorId: author.id })}
-                      className="font-semibold text-[#121820] dark:text-[#e8edf3] hover:text-[#1e5641] dark:hover:text-[#6fd1a6] text-left"
-                    >
-                      {author.name}
-                    </button>
-                    {author.pseudonyms && author.pseudonyms.length > 0 && (
-                      <div className="text-[11px] text-[#6e7887] dark:text-[#8b98a8]">
-                        Pseud.: {author.pseudonyms.join(', ')}
-                      </div>
-                    )}
-                    {incomplete && (
-                      <div className="text-[11px] text-[#8b2635] dark:text-[#f08b97]">
-                        Dados incompletos
-                      </div>
-                    )}
-                  </td>
-                  <td className="py-2.5 px-3 text-[#4e5968] dark:text-[#a7b1bf]">
-                    {gendersLabel}
-                  </td>
-                  <td className="py-2.5 px-3 text-[#4e5968] dark:text-[#a7b1bf]">
-                    {ethnicsLabel}
-                  </td>
-                  <td className="py-2.5 px-3 text-[#4e5968] dark:text-[#a7b1bf]">
-                    {natsLabel} · {author.continent}
-                  </td>
-                  <td className="py-2.5 px-3 text-[#4e5968] dark:text-[#a7b1bf]">
-                    {langsLabel}
-                  </td>
-                  <td className="py-2.5 px-3 text-right font-mono-num text-[#121820] dark:text-[#e8edf3]">
-                    {st.owned} / {st.read}
-                  </td>
-                  <td className="py-2.5 pl-3 pr-4 text-right">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIsNew(false);
-                        setDraft(toDraft(author));
-                      }}
-                      className="inline-flex items-center gap-1 text-[12px] font-medium text-[#1e5641] dark:text-[#6fd1a6] hover:underline"
-                    >
-                      <Pencil className="w-3.5 h-3.5" />
-                      Editar
-                    </button>
+      {authors.length === 0 ? (
+        <div className="border border-[#e3e6ea] dark:border-[#26303d] bg-[#ffffff] dark:bg-[#151b23] rounded-[6px] p-12 text-center space-y-2">
+          <p className="font-display text-[20px] font-semibold text-[#121820] dark:text-[#e8edf3]">
+            Nenhum autor cadastrado ainda
+          </p>
+          <p className="text-[13px] text-[#6e7887] dark:text-[#8b98a8] max-w-md mx-auto">
+            Autores são criados automaticamente ao cadastrar livros no acervo, ou você pode
+            adicionar um novo registro manualmente acima.
+          </p>
+        </div>
+      ) : (
+        <div className="border border-[#e3e6ea] dark:border-[#26303d] bg-[#ffffff] dark:bg-[#151b23] rounded-[6px] overflow-x-auto">
+          <table className="w-full text-left border-collapse min-w-[820px]">
+            <thead>
+              <tr className="border-b border-[#e3e6ea] dark:border-[#26303d] text-[12px] text-[#6e7887] dark:text-[#8b98a8] font-medium">
+                <th className="py-2.5 pl-4 pr-3">Autor</th>
+                <th className="py-2.5 px-3">Identidade de gênero</th>
+                <th className="py-2.5 px-3">Identidade racial/étnica</th>
+                <th className="py-2.5 px-3">Nacionalidades / Continente</th>
+                <th className="py-2.5 px-3">Idiomas</th>
+                <th className="py-2.5 px-3 text-right">Possuídos / Lidos</th>
+                <th className="py-2.5 pl-3 pr-4 text-right">Ação</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#eef0f3] dark:divide-[#222b36] text-[13px]">
+              {filtered.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="py-8 text-center text-[#6e7887] dark:text-[#8b98a8]">
+                    Nenhum autor corresponde ao filtro atual.
                   </td>
                 </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
+              ) : (
+                filtered.map((author) => {
+                  const st = statsByAuthor.get(author.id) ?? { owned: 0, read: 0 };
+                  const incomplete = isAuthorIncomplete(author);
+                  const gendersLabel =
+                    author.genderIdentities && author.genderIdentities.length > 0
+                      ? author.genderIdentities.map((g) => GENDER_LABELS[g]).join(', ')
+                      : GENDER_LABELS[author.gender];
+                  const ethnicsLabel =
+                    author.ethnicIdentities && author.ethnicIdentities.length > 0
+                      ? author.ethnicIdentities.map((e) => ETHNIC_LABELS[e]).join(', ')
+                      : ETHNIC_LABELS[author.ethnicIdentity];
+                  const natsLabel =
+                    author.nationalities && author.nationalities.length > 0
+                      ? author.nationalities.join(', ')
+                      : author.nationality;
+                  const langsLabel =
+                    author.writingLanguages && author.writingLanguages.length > 0
+                      ? author.writingLanguages.join(', ')
+                      : author.originalLanguage;
+
+                  return (
+                    <tr key={author.id} className="hover:bg-[#f7f8f9] dark:hover:bg-[#1c2430]">
+                      <td className="py-2.5 pl-4 pr-3">
+                        <button
+                          type="button"
+                          onClick={() => onNavigate('biblioteca', { authorId: author.id })}
+                          className="font-semibold text-[#121820] dark:text-[#e8edf3] hover:text-[#1e5641] dark:hover:text-[#6fd1a6] text-left"
+                        >
+                          {author.name}
+                        </button>
+                        {author.pseudonyms && author.pseudonyms.length > 0 && (
+                          <div className="text-[11px] text-[#6e7887] dark:text-[#8b98a8]">
+                            Pseud.: {author.pseudonyms.join(', ')}
+                          </div>
+                        )}
+                        {incomplete && (
+                          <div className="text-[11px] text-[#8b2635] dark:text-[#f08b97]">
+                            Dados incompletos
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 text-[#4e5968] dark:text-[#a7b1bf]">
+                        {gendersLabel}
+                      </td>
+                      <td className="py-2.5 px-3 text-[#4e5968] dark:text-[#a7b1bf]">
+                        {ethnicsLabel}
+                      </td>
+                      <td className="py-2.5 px-3 text-[#4e5968] dark:text-[#a7b1bf]">
+                        {natsLabel} · {author.continent}
+                      </td>
+                      <td className="py-2.5 px-3 text-[#4e5968] dark:text-[#a7b1bf]">
+                        {langsLabel}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono-num text-[#121820] dark:text-[#e8edf3]">
+                        {st.owned} / {st.read}
+                      </td>
+                      <td className="py-2.5 pl-3 pr-4 text-right">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsNew(false);
+                            setDraft(toDraft(author));
+                          }}
+                          className="inline-flex items-center gap-1 text-[12px] font-medium text-[#1e5641] dark:text-[#6fd1a6] hover:underline"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                          Editar
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
 
       {/* Edit / Create Author Modal */}
       {draft && (

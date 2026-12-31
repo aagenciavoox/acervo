@@ -3,6 +3,15 @@ import {
   OFFICIAL_LOCATIONS_REGISTRY,
   OfficialLocationEntry,
 } from '../data/officialLocations';
+import {
+  NonBookBarcodeKind,
+  detectNonBookProductBarcode,
+  isStrictIsbn10,
+  isStrictIsbn13,
+  isbn10To13,
+  isbn13To10,
+  isBrazilianIsbn,
+} from './bibliographic/isbn';
 
 export type ScanClassification =
   | {
@@ -30,11 +39,22 @@ export type ScanClassification =
       reason: string;
     }
   | {
+      kind: 'ean_nao_bibliografico';
+      raw: string;
+      code: string;
+      barcodeKind: NonBookBarcodeKind;
+      checksumValid: boolean;
+      reason: string;
+    }
+  | {
       kind: 'isbn';
       raw: string;
       isbn: string; // Preservando zeros à esquerda
+      isbn13: string | null;
+      isbn10: string | null;
       format: 'isbn13' | 'isbn10';
       checksumValid: boolean;
+      isBrazilian: boolean;
     }
   | {
       kind: 'invalido';
@@ -177,26 +197,48 @@ export function classifyScanInput(raw: string): ScanClassification {
     };
   }
 
-  // Prioridade 3: validação de ISBN (13 dígitos EAN/ISBN-13 ou 10 dígitos ISBN-10)
+  // Prioridade 3: reconhecer EAN/UPC de produtos não bibliográficos (789..., 977..., 00..., UPC-A, EAN-8) ANTES de consultar livros
+  const nonBook = detectNonBookProductBarcode(sanitized);
+  if (nonBook) {
+    return {
+      kind: 'ean_nao_bibliografico',
+      raw,
+      code: nonBook.code,
+      barcodeKind: nonBook.barcodeKind,
+      checksumValid: nonBook.checksumValid,
+      reason: nonBook.reason,
+    };
+  }
+
+  // Prioridade 4: validação estrita de ISBN-13 (978/979) e ISBN-10 pelo dígito verificador
   const isbnCandidate = normalizeIsbnPreservingZeros(sanitized);
 
-  if (/^\d{13}$/.test(isbnCandidate)) {
+  if (/^(978|979)\d{10}$/.test(isbnCandidate)) {
+    const checksumValid = isStrictIsbn13(isbnCandidate);
     return {
       kind: 'isbn',
       raw,
       isbn: isbnCandidate,
+      isbn13: isbnCandidate,
+      isbn10: checksumValid ? isbn13To10(isbnCandidate) : null,
       format: 'isbn13',
-      checksumValid: isValidIsbn13Checksum(isbnCandidate),
+      checksumValid,
+      isBrazilian: isBrazilianIsbn(isbnCandidate),
     };
   }
 
   if (/^\d{9}[\dX]$/.test(isbnCandidate)) {
+    const checksumValid = isStrictIsbn10(isbnCandidate);
+    const isbn13 = checksumValid ? isbn10To13(isbnCandidate) : null;
     return {
       kind: 'isbn',
       raw,
       isbn: isbnCandidate,
+      isbn13,
+      isbn10: isbnCandidate,
       format: 'isbn10',
-      checksumValid: isValidIsbn10Checksum(isbnCandidate),
+      checksumValid,
+      isBrazilian: isBrazilianIsbn(isbn13 ?? isbnCandidate),
     };
   }
 
@@ -204,7 +246,7 @@ export function classifyScanInput(raw: string): ScanClassification {
     kind: 'invalido',
     raw,
     normalizedCode: locationCandidate,
-    reason: `Código não reconhecido como etiqueta oficial (E01 / E01-P01) nem ISBN válido (${isbnCandidate.length} caractere${isbnCandidate.length === 1 ? '' : 's'}).`,
+    reason: `Código não reconhecido como etiqueta oficial (E01 / E01-P01), EAN comercial nem ISBN válido (${isbnCandidate.length} caractere${isbnCandidate.length === 1 ? '' : 's'}).`,
   };
 }
 

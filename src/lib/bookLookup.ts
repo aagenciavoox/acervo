@@ -1,23 +1,94 @@
 import { Author, Book } from '../types/library';
 import { SAMPLE_ISBN_CATALOG } from '../data/repository';
 import { buildWorkKey, getAuthorNames, normalizeIsbn } from './analytics';
+import {
+  StoredIsbnCacheEntry,
+  getCachedIsbnEntry,
+  putCachedIsbnEntry,
+} from './localDb';
 
-export type LookupSource = 'local' | 'google_books' | 'open_library';
+import {
+  BibliographicProviderId,
+  CoverCandidate,
+  FieldConflict,
+  FieldProvenanceMap,
+  MergedBibliographicRecord,
+} from './bibliographic/types';
+import {
+  detectNonBookProductBarcode,
+  parseAndNormalizeIsbn,
+} from './bibliographic/isbn';
+import { executeMultiProviderLookup } from './bibliographic/client';
+
+export type LookupSource =
+  | 'local'
+  | 'bookinfo'
+  | 'brasil_api'
+  | 'google_books'
+  | 'isbnlab'
+  | 'open_library'
+  | 'cache';
+export type IsbnLookupStatus = 'found' | 'not_found' | 'service_unavailable';
 
 export interface BookLookupResult {
   title: string;
   subtitle?: string;
   authorName: string;
+  authors?: string[];
+  translators?: string[];
+  illustrators?: string[];
   isbn: string;
   publisher: string;
+  imprint?: string;
   publicationYear: number | null;
+  editionNumber?: string;
   pages: number;
   genre: string;
   subgenre?: string;
+  genres?: string[];
+  subjects?: string[];
+  seriesName?: string;
+  seriesVolume?: number | null;
+  synopsis?: string;
+  format?: 'impresso' | 'ebook' | 'audiolivro' | 'box' | 'outro';
   originalLanguage: string;
   coverUrl?: string | null;
   source: LookupSource;
+  fieldProvenance?: FieldProvenanceMap;
+  conflicts?: FieldConflict[];
+  coverCandidates?: CoverCandidate[];
 }
+
+export interface IsbnLookupOutcome {
+  isbn: string;
+  status: IsbnLookupStatus;
+  result: BookLookupResult | null;
+  fromCache: boolean;
+  attempts: number;
+  error?: string;
+  sourcesTried: string[];
+  merged?: MergedBibliographicRecord;
+}
+
+export interface LookupExecutionOptions {
+  /** Skip cache read (used during manual forced retry). */
+  bypassCache?: boolean;
+  /** Maximum retries per transient failure (default 2 -> up to 3 total attempts). */
+  maxRetries?: number;
+  /** Progressive retry backoff delays in ms (default [400, 1200]). */
+  retryDelaysMs?: number[];
+  /** Timeout per HTTP request in ms (default 6000). */
+  timeoutMs?: number;
+  /** Custom fetch function (injectable for isolated tests). */
+  fetchImpl?: typeof fetch;
+  /** Custom sleep function (injectable for deterministic tests). */
+  sleepImpl?: (ms: number) => Promise<void>;
+  /** Custom online check (injectable for offline interruption tests). */
+  isOnlineImpl?: () => boolean;
+}
+
+const FOUND_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const NOT_FOUND_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
 const LANGUAGE_MAP: Record<string, string> = {
   pt: 'Português',
@@ -133,6 +204,7 @@ export function parseGoogleBooksVolume(
 
   const imageLinks = info.imageLinks;
   const rawCover =
+    imageLinks?.extraLarge ||
     imageLinks?.large ||
     imageLinks?.medium ||
     imageLinks?.thumbnail ||
@@ -205,88 +277,546 @@ export function parseOpenLibraryEntry(
   };
 }
 
-async function fetchJsonWithTimeout(url: string, timeoutMs = 6000): Promise<unknown | null> {
-  const controller = new AbortController();
-  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const resp = await fetch(url, { signal: controller.signal });
-    if (!resp.ok) return null;
-    return await resp.json();
-  } catch {
-    return null;
-  } finally {
-    globalThis.clearTimeout(timer);
+interface BrasilApiIsbnResponse {
+  isbn?: string;
+  title?: string;
+  subtitle?: string | null;
+  authors?: string[];
+  publisher?: string | null;
+  year?: number | string | null;
+  page_count?: number | null;
+  subjects?: string[];
+  cover_url?: string | null;
+}
+
+export function parseBrasilApiIsbn(
+  data: BrasilApiIsbnResponse | null | undefined,
+  cleanIsbn: string
+): BookLookupResult | null {
+  if (!data || !data.title?.trim()) return null;
+  return {
+    title: data.title.trim(),
+    subtitle: data.subtitle?.trim() || undefined,
+    authorName: (data.authors ?? []).map((a) => a.trim()).filter(Boolean).join(', '),
+    isbn: cleanIsbn,
+    publisher: data.publisher?.trim() || '',
+    publicationYear: parseYearFromDateString(data.year),
+    pages: typeof data.page_count === 'number' && data.page_count > 0 ? data.page_count : 0,
+    genre: mapCategoriesToGenre(data.subjects),
+    originalLanguage: 'Português',
+    coverUrl: normalizeCoverUrl(data.cover_url),
+    source: 'brasil_api',
+  };
+}
+
+interface ProviderFetchResult {
+  kind: 'ok' | 'not_found' | 'transient_error';
+  data?: unknown;
+  httpStatus?: number;
+  error?: string;
+  attempts: number;
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => globalThis.setTimeout(resolve, ms));
+}
+
+function defaultIsOnline(): boolean {
+  if (typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean') {
+    return navigator.onLine;
   }
+  return true;
+}
+
+async function fetchJsonResilient(
+  url: string,
+  options: LookupExecutionOptions
+): Promise<ProviderFetchResult> {
+  const fetchFn = options.fetchImpl ?? globalThis.fetch;
+  const sleepFn = options.sleepImpl ?? defaultSleep;
+  const isOnlineFn = options.isOnlineImpl ?? defaultIsOnline;
+  const maxRetries = options.maxRetries ?? 2;
+  const retryDelays = options.retryDelaysMs ?? [400, 1200];
+  const timeoutMs = options.timeoutMs ?? 6000;
+
+  if (!isOnlineFn()) {
+    return {
+      kind: 'transient_error',
+      error: 'Sem conexão com a internet.',
+      attempts: 1,
+    };
+  }
+
+  let attempts = 0;
+  let lastError = 'Serviço temporariamente indisponível.';
+  let lastStatus: number | undefined;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    attempts += 1;
+    const controller = new AbortController();
+    const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const resp = await fetchFn(url, { signal: controller.signal });
+      lastStatus = resp.status;
+      if (resp.ok) {
+        const data = await resp.json();
+        return { kind: 'ok', data, httpStatus: resp.status, attempts };
+      }
+      if (resp.status === 404 || resp.status === 400) {
+        return { kind: 'not_found', httpStatus: resp.status, attempts };
+      }
+      // 429 Too Many Requests or 5xx -> transient, retry with progressive backoff
+      if (resp.status === 429 || resp.status >= 500) {
+        lastError =
+          resp.status === 429
+            ? 'Limite de consultas atingido (HTTP 429).'
+            : `Serviço indisponível (HTTP ${resp.status}).`;
+      } else {
+        return {
+          kind: 'transient_error',
+          httpStatus: resp.status,
+          error: `Erro HTTP ${resp.status}`,
+          attempts,
+        };
+      }
+    } catch (err) {
+      if (!isOnlineFn()) {
+        return {
+          kind: 'transient_error',
+          error: 'Conexão interrompida durante a consulta.',
+          attempts,
+        };
+      }
+      lastError =
+        err instanceof Error && err.name === 'AbortError'
+          ? 'Tempo limite excedido na consulta.'
+          : 'Falha de rede ao consultar fonte bibliográfica.';
+    } finally {
+      globalThis.clearTimeout(timer);
+    }
+
+    if (attempt < maxRetries) {
+      const delay = retryDelays[Math.min(attempt, retryDelays.length - 1)] ?? 800;
+      await sleepFn(delay);
+    }
+  }
+
+  return {
+    kind: 'transient_error',
+    httpStatus: lastStatus,
+    error: lastError,
+    attempts,
+  };
+}
+
+function mergeLookupResults(
+  primary: BookLookupResult,
+  secondary: BookLookupResult | null
+): BookLookupResult {
+  if (!secondary) return primary;
+  return {
+    ...primary,
+    title: primary.title || secondary.title,
+    subtitle: primary.subtitle || secondary.subtitle,
+    authorName: primary.authorName || secondary.authorName,
+    publisher: primary.publisher || secondary.publisher,
+    publicationYear: primary.publicationYear ?? secondary.publicationYear,
+    pages: primary.pages || secondary.pages,
+    genre: primary.genre || secondary.genre,
+    originalLanguage:
+      primary.originalLanguage && primary.originalLanguage !== 'Português'
+        ? primary.originalLanguage
+        : secondary.originalLanguage || primary.originalLanguage,
+    coverUrl: primary.coverUrl || secondary.coverUrl || null,
+  };
+}
+
+/**
+ * Resolves cover URL from alternative sources when primary hit has no verified cover.
+ * Checks Open Library search/covers and Google Books volume links without throwing.
+ */
+export async function resolveAlternativeCoverUrl(
+  isbn: string,
+  candidates: Array<string | null | undefined>,
+  options: LookupExecutionOptions = {}
+): Promise<string | null> {
+  const uniqueCandidates = Array.from(
+    new Set(
+      [
+        ...candidates.map((c) => normalizeCoverUrl(c)),
+        isbn.length >= 10
+          ? `https://covers.openlibrary.org/b/isbn/${isbn}-L.jpg?default=false`
+          : null,
+        isbn.length >= 10
+          ? `https://covers.openlibrary.org/b/isbn/${isbn}-M.jpg?default=false`
+          : null,
+      ].filter((u): u is string => Boolean(u))
+    )
+  );
+
+  // Prefer already-known non-OpenLibrary direct cover URLs (e.g., BrasilAPI or Google Books)
+  const directNonOl = uniqueCandidates.find((u) => !u.includes('covers.openlibrary.org'));
+  if (directNonOl) return directNonOl;
+
+  // For Open Library covers, validate with HEAD when online to avoid 404 broken images
+  const fetchFn = options.fetchImpl ?? globalThis.fetch;
+  const isOnlineFn = options.isOnlineImpl ?? defaultIsOnline;
+  if (!isOnlineFn() || typeof fetchFn !== 'function') {
+    return uniqueCandidates[0] ?? null;
+  }
+
+  for (const url of uniqueCandidates) {
+    const controller = new AbortController();
+    const timer = globalThis.setTimeout(() => controller.abort(), 3000);
+    try {
+      const resp = await fetchFn(url, { method: 'HEAD', signal: controller.signal });
+      if (resp.ok) {
+        return url;
+      }
+    } catch {
+      // ignore and try next source
+    } finally {
+      globalThis.clearTimeout(timer);
+    }
+  }
+
+  return null;
+}
+
+function mapProviderToLookupSource(provider: BibliographicProviderId | null): LookupSource {
+  switch (provider) {
+    case 'bookinfo':
+      return 'bookinfo';
+    case 'brasilapi_cbl':
+    case 'brasilapi_mercado_editorial':
+      return 'brasil_api';
+    case 'google_books':
+      return 'google_books';
+    case 'isbnlab':
+      return 'isbnlab';
+    case 'open_library':
+      return 'open_library';
+    default:
+      return 'brasil_api';
+  }
+}
+
+/**
+ * Resilient multi-API bibliographic lookup:
+ * - Pre-validates ISBN-10/ISBN-13 check digits and rejects non-bibliographic product EANs BEFORE querying APIs.
+ * - Uses persistent IndexedDB cache by ISBN.
+ * - Delegates to the server-side multi-API proxy (`/api/bibliographic/lookup/:isbn`) when running in browser
+ *   so credentials remain strictly on the server, falling back cleanly to public adapters when offline/static.
+ * - Merges 18 bibliographic fields individually with field provenance, conflict alternatives, and validated cover candidates.
+ */
+export async function lookupBookByIsbnDetailed(
+  rawIsbn: string,
+  options: LookupExecutionOptions = {}
+): Promise<IsbnLookupOutcome> {
+  const clean = normalizeIsbn(rawIsbn);
+
+  // 0. Reject non-bibliographic EAN/UPC product barcodes and invalid check digits BEFORE any API call
+  const nonBook = detectNonBookProductBarcode(clean);
+  if (nonBook) {
+    return {
+      isbn: clean,
+      status: 'not_found',
+      result: null,
+      fromCache: false,
+      attempts: 0,
+      error: nonBook.reason,
+      sourcesTried: [],
+    };
+  }
+
+  const parsedIsbn = parseAndNormalizeIsbn(clean);
+  if (!parsedIsbn || !parsedIsbn.checksumValid) {
+    return {
+      isbn: clean,
+      status: 'not_found',
+      result: null,
+      fromCache: false,
+      attempts: 0,
+      error: 'ISBN inválido (dígito verificador incorreto).',
+      sourcesTried: [],
+    };
+  }
+
+  const cacheKey = parsedIsbn.isbn13 ?? parsedIsbn.normalized;
+
+  // 1. Persistent cache (IndexedDB / localStorage / memory)
+  if (!options.bypassCache) {
+    const cached = (await getCachedIsbnEntry(cacheKey)) ?? (await getCachedIsbnEntry(clean));
+    if (cached) {
+      return {
+        isbn: clean,
+        status: cached.status,
+        result: cached.result
+          ? {
+              ...cached.result,
+              source: (cached.result.source as LookupSource) || 'cache',
+              fieldProvenance: cached.result.fieldProvenance as FieldProvenanceMap | undefined,
+              conflicts: cached.result.conflicts as FieldConflict[] | undefined,
+              coverCandidates: cached.result.coverCandidates as CoverCandidate[] | undefined,
+            }
+          : null,
+        fromCache: true,
+        attempts: 0,
+        sourcesTried: cached.sourcesTried,
+      };
+    }
+  }
+
+  // 2. Multi-API resolution via server proxy (in browser) or direct adapters (in tests / static mode)
+  const merged = await executeMultiProviderLookup(parsedIsbn.normalized, {
+    bypassCache: options.bypassCache,
+    preferDirectInTests: Boolean(options.fetchImpl || options.isOnlineImpl),
+    fetchImpl: options.fetchImpl,
+    sleepImpl: options.sleepImpl,
+    isOnlineImpl: options.isOnlineImpl,
+    maxRetries: options.maxRetries,
+    retryDelaysMs: options.retryDelaysMs,
+  });
+
+  const sourcesTried = merged.providerTraces
+    .filter((t) => t.status !== 'disabled' && t.status !== 'unconfigured')
+    .map((t) => t.provider);
+  const totalAttempts = merged.providerTraces.reduce((sum, t) => sum + t.attempts, 0);
+
+  if (merged.overallStatus === 'found' && merged.title) {
+    const finalResult: BookLookupResult = {
+      title: merged.title,
+      subtitle: merged.subtitle,
+      authorName: merged.authors.join(', '),
+      authors: merged.authors,
+      translators: merged.translators,
+      illustrators: merged.illustrators,
+      isbn: merged.isbn13 ?? merged.isbn,
+      publisher: merged.publisher,
+      imprint: merged.imprint,
+      publicationYear: merged.publicationYear,
+      editionNumber: merged.editionNumber,
+      pages: merged.pages,
+      genre: merged.genres[0] ?? '',
+      genres: merged.genres,
+      subjects: merged.subjects,
+      seriesName: merged.seriesName,
+      seriesVolume: merged.seriesVolume,
+      synopsis: merged.synopsis,
+      format: merged.format,
+      originalLanguage: merged.language || (merged.isBrazilianIsbn ? 'Português' : ''),
+      coverUrl: merged.coverUrl,
+      source: mapProviderToLookupSource(merged.primarySource),
+      fieldProvenance: merged.fieldProvenance,
+      conflicts: merged.conflicts,
+      coverCandidates: merged.coverCandidates,
+    };
+
+    const now = Date.now();
+    const cacheEntry: StoredIsbnCacheEntry = {
+      isbn: cacheKey,
+      status: 'found',
+      result: {
+        ...finalResult,
+        fieldProvenance: finalResult.fieldProvenance as Record<
+          string,
+          { source: string; sourceLabel: string; fetchedAt: string }
+        >,
+        conflicts: finalResult.conflicts,
+        coverCandidates: finalResult.coverCandidates,
+      },
+      cachedAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + FOUND_CACHE_TTL_MS).toISOString(),
+      sourcesTried,
+    };
+    await putCachedIsbnEntry(cacheEntry);
+
+    return {
+      isbn: clean,
+      status: 'found',
+      result: finalResult,
+      fromCache: merged.fromCache,
+      attempts: merged.fromCache ? 0 : Math.max(1, totalAttempts),
+      sourcesTried,
+      merged,
+    };
+  }
+
+  if (merged.overallStatus === 'service_unavailable') {
+    return {
+      isbn: clean,
+      status: 'service_unavailable',
+      result: null,
+      fromCache: false,
+      attempts: totalAttempts,
+      error: merged.error || 'Serviços bibliográficos temporariamente indisponíveis.',
+      sourcesTried,
+      merged,
+    };
+  }
+
+  const now = Date.now();
+  await putCachedIsbnEntry({
+    isbn: cacheKey,
+    status: 'not_found',
+    result: null,
+    cachedAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + NOT_FOUND_CACHE_TTL_MS).toISOString(),
+    sourcesTried,
+  });
+
+  return {
+    isbn: clean,
+    status: 'not_found',
+    result: null,
+    fromCache: false,
+    attempts: totalAttempts,
+    error: merged.error,
+    sourcesTried,
+    merged,
+  };
 }
 
 export async function lookupBookByIsbn(rawIsbn: string): Promise<BookLookupResult | null> {
-  const clean = normalizeIsbn(rawIsbn);
-  if (clean.length < 10) return null;
-
-  // 1. Instant local sample catalog match with direct Open Library cover URL
-  const localHit = SAMPLE_ISBN_CATALOG[clean];
-  if (localHit) {
-    return {
-      ...localHit,
-      isbn: clean,
-      coverUrl: `https://covers.openlibrary.org/b/isbn/${clean}-L.jpg?default=false`,
-      source: 'local',
-    };
-  }
-
-  // 2. Open Library API first (CORS-friendly, no rate-limit 429 errors)
-  const olData = (await fetchJsonWithTimeout(
-    `https://openlibrary.org/api/books?bibkeys=ISBN:${encodeURIComponent(clean)}&format=json&jscmd=data`
-  )) as Record<string, OpenLibraryEntry> | null;
-  const olParsed = parseOpenLibraryEntry(olData?.[`ISBN:${clean}`], clean);
-
-  if (olParsed && olParsed.pages > 0 && olParsed.publisher) {
-    return olParsed;
-  }
-
-  // 3. Google Books API fallback / enrichment (strong Portuguese metadata)
-  const googleData = (await fetchJsonWithTimeout(
-    `https://www.googleapis.com/books/v1/volumes?q=isbn:${encodeURIComponent(clean)}&maxResults=3`
-  )) as { items?: GoogleBooksVolumeItem[] } | null;
-
-  const googleParsed =
-    googleData?.items
-      ?.map((item) => parseGoogleBooksVolume(item, clean))
-      .find((res): res is BookLookupResult => res !== null) ?? null;
-
-  if (googleParsed && olParsed) {
-    return {
-      ...googleParsed,
-      publisher: googleParsed.publisher || olParsed.publisher,
-      publicationYear: googleParsed.publicationYear ?? olParsed.publicationYear,
-      pages: googleParsed.pages || olParsed.pages,
-      genre: googleParsed.genre || olParsed.genre,
-      coverUrl: googleParsed.coverUrl || olParsed.coverUrl,
-    };
-  }
-
-  return olParsed ?? googleParsed;
+  const outcome = await lookupBookByIsbnDetailed(rawIsbn);
+  return outcome.result;
 }
+
+/**
+ * Concurrency-bounded queue for bibliographic ISBN lookups during fast continuous USB scanning.
+ * Guarantees at most `maxConcurrency` simultaneous network lookups, deduplicates in-flight ISBNs,
+ * and never blocks callers from enqueueing new items.
+ */
+interface QueuedLookupTask {
+  itemId: string;
+  isbn: string;
+  bypassCache?: boolean;
+  onComplete: (itemId: string, outcome: IsbnLookupOutcome) => void;
+}
+
+export class IsbnLookupQueue {
+  private readonly maxConcurrency: number;
+  private readonly lookupFn: (
+    isbn: string,
+    opts?: LookupExecutionOptions
+  ) => Promise<IsbnLookupOutcome>;
+  private pending: QueuedLookupTask[] = [];
+  private activeCount = 0;
+  private maxObservedConcurrency = 0;
+  private completedCount = 0;
+  private failedCount = 0;
+  private inFlightByIsbn = new Map<string, Promise<IsbnLookupOutcome>>();
+  private drainResolvers: Array<() => void> = [];
+
+  constructor(options?: {
+    maxConcurrency?: number;
+    lookupFn?: (isbn: string, opts?: LookupExecutionOptions) => Promise<IsbnLookupOutcome>;
+  }) {
+    this.maxConcurrency = Math.max(1, options?.maxConcurrency ?? 3);
+    this.lookupFn = options?.lookupFn ?? lookupBookByIsbnDetailed;
+  }
+
+  enqueue(task: QueuedLookupTask) {
+    this.pending.push(task);
+    this.pump();
+  }
+
+  private pump() {
+    while (this.activeCount < this.maxConcurrency && this.pending.length > 0) {
+      const task = this.pending.shift()!;
+      this.activeCount += 1;
+      if (this.activeCount > this.maxObservedConcurrency) {
+        this.maxObservedConcurrency = this.activeCount;
+      }
+
+      const norm = normalizeIsbn(task.isbn);
+      let promise = !task.bypassCache ? this.inFlightByIsbn.get(norm) : undefined;
+      if (!promise) {
+        promise = this.lookupFn(task.isbn, { bypassCache: task.bypassCache }).finally(() => {
+          if (this.inFlightByIsbn.get(norm) === promise) {
+            this.inFlightByIsbn.delete(norm);
+          }
+        });
+        if (!task.bypassCache && norm) {
+          this.inFlightByIsbn.set(norm, promise);
+        }
+      }
+
+      promise
+        .then((outcome) => {
+          this.completedCount += 1;
+          if (outcome.status === 'service_unavailable') {
+            this.failedCount += 1;
+          }
+          task.onComplete(task.itemId, outcome);
+        })
+        .catch((err) => {
+          this.completedCount += 1;
+          this.failedCount += 1;
+          task.onComplete(task.itemId, {
+            isbn: norm,
+            status: 'service_unavailable',
+            result: null,
+            fromCache: false,
+            attempts: 1,
+            error: err instanceof Error ? err.message : 'Erro inesperado na consulta.',
+            sourcesTried: [],
+          });
+        })
+        .finally(() => {
+          this.activeCount -= 1;
+          this.pump();
+          if (this.activeCount === 0 && this.pending.length === 0) {
+            const resolvers = this.drainResolvers.splice(0, this.drainResolvers.length);
+            resolvers.forEach((resolve) => resolve());
+          }
+        });
+    }
+  }
+
+  whenIdle(): Promise<void> {
+    if (this.activeCount === 0 && this.pending.length === 0) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      this.drainResolvers.push(resolve);
+    });
+  }
+
+  getStats() {
+    return {
+      active: this.activeCount,
+      queued: this.pending.length,
+      completed: this.completedCount,
+      failed: this.failedCount,
+      maxObservedConcurrency: this.maxObservedConcurrency,
+    };
+  }
+}
+
+export const sharedIsbnLookupQueue = new IsbnLookupQueue({ maxConcurrency: 3 });
 
 export async function searchBooksByQuery(query: string): Promise<BookLookupResult[]> {
   const trimmed = query.trim();
   if (trimmed.length < 2) return [];
 
-  const data = (await fetchJsonWithTimeout(
-    `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(trimmed)}&maxResults=6&langRestrict=pt`
-  )) as { items?: GoogleBooksVolumeItem[] } | null;
+  const res = await fetchJsonResilient(
+    `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(trimmed)}&maxResults=6&langRestrict=pt`,
+    { maxRetries: 1, retryDelaysMs: [300] }
+  );
 
-  let items = data?.items ?? [];
+  let items = (res.kind === 'ok' ? (res.data as { items?: GoogleBooksVolumeItem[] })?.items : null) ?? [];
   if (items.length === 0) {
-    const broadData = (await fetchJsonWithTimeout(
-      `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(trimmed)}&maxResults=6`
-    )) as { items?: GoogleBooksVolumeItem[] } | null;
-    items = broadData?.items ?? [];
+    const broadRes = await fetchJsonResilient(
+      `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(trimmed)}&maxResults=6`,
+      { maxRetries: 1, retryDelaysMs: [300] }
+    );
+    items = (broadRes.kind === 'ok' ? (broadRes.data as { items?: GoogleBooksVolumeItem[] })?.items : null) ?? [];
   }
 
   return items
     .map((item) => parseGoogleBooksVolume(item))
-    .filter((res): res is BookLookupResult => res !== null);
+    .filter((resItem): resItem is BookLookupResult => resItem !== null);
 }
 
 export function findExistingDuplicates(
@@ -348,11 +878,9 @@ export async function compressImageToDataUrl(
         canvas.height = targetH;
         const ctx = canvas.getContext('2d');
         if (!ctx) {
-          reject(new Error('Seu navegador não conseguiu compactar a imagem.'));
+          resolve(String(reader.result));
           return;
         }
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, targetW, targetH);
         ctx.drawImage(img, 0, 0, targetW, targetH);
         resolve(canvas.toDataURL('image/jpeg', quality));
       };

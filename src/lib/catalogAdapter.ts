@@ -88,6 +88,9 @@ export function mapRealBookToCatalogItem(
       ? ` · Pos. ${String(copy.shelfPosition).padStart(2, '0')}`
       : '';
 
+  const officialLocationCode =
+    bc && sh ? `${bc.code}-P${String(sh.number).padStart(2, '0')}` : null;
+
   const addedOrder = book.registeredAt
     ? Date.parse(book.registeredAt) || index + 1
     : index + 1;
@@ -99,26 +102,30 @@ export function mapRealBookToCatalogItem(
     editionLabel: `${editionParts.join(' · ')}${shelfPosSuffix}`,
     title: book.title,
     author: authorNames || 'Autor não informado',
+    authorIds: book.authorIds,
     publisher: book.publisher || 'Não informada',
     publicationYear: book.publicationYear ?? new Date().getFullYear(),
     binding,
     pages: book.pages || 0,
     currentPage: book.pagesRead || 0,
     isbn: book.isbn || '',
-    genre: book.genre || 'Geral',
+    genre: book.genre || '',
+    themes: book.themes,
     status: book.status,
     acquisitionType: book.acquisitionType,
-    locationCode: hasLocation ? location : null,
+    locationCode: officialLocationCode ?? (hasLocation ? location : null),
     bookcaseCode: bc?.code ?? null,
     shelfTheme: sh?.label || bc?.name || null,
-    hasCover: Boolean(book.hasCover && book.coverUrl),
+    hasCover: Boolean(book.hasCover),
     coverUrl: book.coverUrl ?? null,
     coverTone: book.coverTone || '#1e5641',
+    seriesId: book.seriesId ?? null,
     seriesName: series?.name ?? null,
     seriesVolume: book.seriesVolume ?? null,
     seriesLabel: series
       ? `${series.name}${book.seriesVolume ? ` · Vol. ${book.seriesVolume}` : ''}`
       : null,
+    arcoCode: book.arcoCode ?? null,
     awaitingReview: Boolean(book.awaitingReview),
     addedOrder,
     notes: book.notes,

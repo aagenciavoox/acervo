@@ -1,7 +1,18 @@
-import { useRef, useState } from 'react';
-import { ArrowRight, Download, RotateCcw, Trash2, Upload } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowRight,
+  Database,
+  Download,
+  RefreshCw,
+  RotateCcw,
+  Trash2,
+  Upload,
+} from 'lucide-react';
 import { Bookcase, LibrarySettings, SchemaBackupMeta, ViewId } from '../../types/library';
 import { LegacyContentsSummary } from '../../lib/explore';
+import { StorageDiagnostics, formatBytesBR } from '../../lib/localDb';
+import { BibliographicProvidersPanel } from '../settings/BibliographicProvidersPanel';
 
 interface EntityCounts {
   authors: number;
@@ -19,6 +30,10 @@ interface SettingsViewProps {
   schemaBackups: SchemaBackupMeta[];
   saveRevision: number;
   updatedAt: string;
+  saveError?: string | null;
+  storageDiagnostics?: StorageDiagnostics | null;
+  onRefreshStorageDiagnostics?: () => void;
+  onClearIsbnCache?: () => Promise<void> | void;
   legacyContentsSummary: LegacyContentsSummary;
   onUpdateSettings: (partial: Partial<LibrarySettings>) => void;
   onUpdateBookcase: (bookcase: Bookcase) => void;
@@ -49,6 +64,10 @@ export function SettingsView({
   schemaBackups,
   saveRevision,
   updatedAt,
+  saveError,
+  storageDiagnostics,
+  onRefreshStorageDiagnostics,
+  onClearIsbnCache,
   legacyContentsSummary,
   onUpdateSettings,
   onUpdateBookcase,
@@ -63,6 +82,10 @@ export function SettingsView({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [confirmReset, setConfirmReset] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
+
+  useEffect(() => {
+    onRefreshStorageDiagnostics?.();
+  }, [onRefreshStorageDiagnostics, saveRevision]);
 
   const totalShelves = bookcases.reduce((acc, bc) => acc + bc.shelves.length, 0);
 
@@ -244,6 +267,98 @@ export function SettingsView({
           )}
         </div>
 
+        <div className="p-3.5 rounded-[5px] border border-[#eef0f3] dark:border-[#222b36] bg-[#f7f8f9] dark:bg-[#0e1217] space-y-3 text-[12.5px]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="font-semibold text-[#121820] dark:text-[#e8edf3] inline-flex items-center gap-1.5">
+              <Database className="w-4 h-4 text-[#1e5641] dark:text-[#6fd1a6]" />
+              Armazenamento local e capacidade
+            </div>
+            <div className="flex items-center gap-2">
+              {onRefreshStorageDiagnostics && (
+                <button
+                  type="button"
+                  onClick={onRefreshStorageDiagnostics}
+                  className="text-[11.5px] font-medium text-[#4e5968] dark:text-[#a7b1bf] hover:text-[#1e5641] dark:hover:text-[#6fd1a6] inline-flex items-center gap-1"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  Atualizar
+                </button>
+              )}
+              {onClearIsbnCache && (
+                <button
+                  type="button"
+                  onClick={() => void onClearIsbnCache()}
+                  className="text-[11.5px] font-medium text-[#1e5641] dark:text-[#6fd1a6] hover:underline"
+                >
+                  Limpar cache de ISBN
+                </button>
+              )}
+            </div>
+          </div>
+
+          {(saveError || storageDiagnostics?.lastWriteError) && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 px-3 py-2 rounded-[4px] border border-[#b47b1e]/40 bg-[#fef6e4] dark:bg-[#3d2d07]/60 text-[12px] text-[#7d520b] dark:text-[#f0c774]"
+            >
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{saveError || storageDiagnostics?.lastWriteError}</span>
+            </div>
+          )}
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            <div className="px-3 py-2 rounded-[4px] border border-[#e3e6ea] dark:border-[#26303d] bg-white dark:bg-[#151b23]">
+              <div className="text-[11px] text-[#6e7887] dark:text-[#8b98a8]">Motor ativo</div>
+              <div className="text-[12.5px] font-semibold text-[#121820] dark:text-[#e8edf3] mt-0.5">
+                {storageDiagnostics?.backend ?? 'IndexedDB + localStorage'}
+              </div>
+            </div>
+            <div className="px-3 py-2 rounded-[4px] border border-[#e3e6ea] dark:border-[#26303d] bg-white dark:bg-[#151b23]">
+              <div className="text-[11px] text-[#6e7887] dark:text-[#8b98a8]">Catálogo atual</div>
+              <div className="font-mono-num text-[14px] font-semibold text-[#121820] dark:text-[#e8edf3] mt-0.5">
+                {storageDiagnostics ? formatBytesBR(storageDiagnostics.stateBytes) : '—'}
+              </div>
+            </div>
+            <div className="px-3 py-2 rounded-[4px] border border-[#e3e6ea] dark:border-[#26303d] bg-white dark:bg-[#151b23]">
+              <div className="text-[11px] text-[#6e7887] dark:text-[#8b98a8]">
+                Capas locais ({storageDiagnostics?.coversCount ?? 0})
+              </div>
+              <div className="font-mono-num text-[14px] font-semibold text-[#121820] dark:text-[#e8edf3] mt-0.5">
+                {storageDiagnostics ? formatBytesBR(storageDiagnostics.coversBytes) : '—'}
+              </div>
+            </div>
+            <div className="px-3 py-2 rounded-[4px] border border-[#e3e6ea] dark:border-[#26303d] bg-white dark:bg-[#151b23]">
+              <div className="text-[11px] text-[#6e7887] dark:text-[#8b98a8]">
+                Cache ISBN ({storageDiagnostics?.isbnCacheCount ?? 0})
+              </div>
+              <div className="font-mono-num text-[14px] font-semibold text-[#121820] dark:text-[#e8edf3] mt-0.5">
+                {storageDiagnostics ? formatBytesBR(storageDiagnostics.isbnCacheBytes) : '—'}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[#4e5968] dark:text-[#a7b1bf] tabular-nums">
+            <span>
+              Cota estimada do navegador:{' '}
+              <strong className="font-mono-num text-[#121820] dark:text-[#e8edf3]">
+                {storageDiagnostics?.browserUsageBytes != null &&
+                storageDiagnostics?.browserQuotaBytes != null
+                  ? `${formatBytesBR(storageDiagnostics.browserUsageBytes)} de ${formatBytesBR(
+                      storageDiagnostics.browserQuotaBytes
+                    )}`
+                  : `localStorage: ${formatBytesBR(storageDiagnostics?.localStorageUsedBytes ?? 0)}`}
+              </strong>
+            </span>
+            <span>
+              Projeção para 5.000 exemplares com capas:{' '}
+              <strong className="font-mono-num text-[#1e5641] dark:text-[#6fd1a6]">
+                ~{formatBytesBR(storageDiagnostics?.estimated5000Bytes ?? 120 * 1024 * 1024)}
+              </strong>{' '}
+              (suportado via IndexedDB)
+            </span>
+          </div>
+        </div>
+
         <div className="p-3.5 rounded-[5px] border border-[#eef0f3] dark:border-[#222b36] bg-[#f7f8f9] dark:bg-[#0e1217] text-[12.5px] text-[#4e5968] dark:text-[#a7b1bf] space-y-1">
           <div className="font-semibold text-[#121820] dark:text-[#e8edf3]">
             Registros preservados da antiga área de Conteúdos
@@ -366,6 +481,8 @@ export function SettingsView({
           )}
         </div>
       </section>
+      {/* Consultas bibliográficas multi-API (saúde, credenciais no servidor, cotas e prioridade) */}
+      <BibliographicProvidersPanel />
     </div>
   );
 }

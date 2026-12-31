@@ -10,15 +10,57 @@ import {
   migrateFlatBooksToRelational,
   normalizeAuthor,
 } from '../lib/dataModel';
-import { DEFAULT_ARCO_CATEGORIES, createSeedState } from './seed';
+import { DEFAULT_ARCO_CATEGORIES, SEED_BOOKCASES, createSeedState } from './seed';
+import {
+  buildLightweightLocalStorageMirror,
+  isIndexedDbAvailable,
+  isQuotaExceededError,
+  loadLibraryStateFromIdb,
+  recordStorageWriteHealth,
+  saveLibraryStateToIdb,
+} from '../lib/localDb';
 
 const STORAGE_KEY = 'acervo_library_state_v1';
+
+export function createEmptyLibraryState(): LibraryState {
+  return {
+    version: CURRENT_SCHEMA_VERSION,
+    revision: 1,
+    updatedAt: new Date().toISOString(),
+    works: [],
+    editions: [],
+    copies: [],
+    readingRecords: [],
+    books: [],
+    authors: [],
+    series: [],
+    bookcases: SEED_BOOKCASES.map((bc) => ({
+      ...bc,
+      shelves: bc.shelves.map((s) => ({ ...s })),
+    })),
+    settings: {
+      ownerName: 'Minha Biblioteca',
+      ownerHandle: 'Acervo local',
+      theme: 'light',
+      yearlyReadingGoal: 24,
+      defaultBookCapacityPerShelf: 16,
+    },
+    arcoCategories: DEFAULT_ARCO_CATEGORIES,
+    legacyContents: [],
+    schemaBackups: [],
+    favorites: [],
+    notifications: [],
+    recentSearches: [],
+  };
+}
 
 export interface SaveResult {
   revision: number;
   updatedAt: string;
   ok: boolean;
   error?: string;
+  warning?: string;
+  quotaExceeded?: boolean;
 }
 
 export interface LibraryRepository {
@@ -226,9 +268,9 @@ export const libraryRepository: LibraryRepository = {
     try {
       const raw = window.localStorage.getItem(STORAGE_KEY);
       if (!raw) {
-        const seed = createSeedState();
-        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(seed));
-        return seed;
+        const empty = createEmptyLibraryState();
+        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(empty));
+        return empty;
       }
       const parsed = JSON.parse(raw) as Record<string, unknown>;
       const rawVersion = typeof parsed?.version === 'number' ? parsed.version : 1;
@@ -256,15 +298,15 @@ export const libraryRepository: LibraryRepository = {
         return migrated;
       }
     } catch {
-      // Fallback to seed if storage is unavailable or corrupted
+      // Fallback to empty state if storage is unavailable or corrupted
     }
-    const seed = createSeedState();
+    const empty = createEmptyLibraryState();
     try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(seed));
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(empty));
     } catch {
       // Ignore storage write errors in restricted browsing contexts
     }
-    return seed;
+    return empty;
   },
 
   save(state: LibraryState): SaveResult {
@@ -275,21 +317,83 @@ export const libraryRepository: LibraryRepository = {
       revision: (state.revision ?? 0) + 1,
       updatedAt,
     };
+
+    // Always persist complete state (including base64 covers) to IndexedDB when available
+    const idbAvailable = isIndexedDbAvailable();
+    if (idbAvailable) {
+      void saveLibraryStateToIdb(nextState);
+    }
+
+    if (typeof window === 'undefined' || !window.localStorage) {
+      if (idbAvailable) {
+        recordStorageWriteHealth('ok', null);
+        return { revision: nextState.revision, updatedAt, ok: true };
+      }
+      recordStorageWriteHealth('degraded', 'Armazenamento local indisponível neste ambiente.');
+      return {
+        revision: nextState.revision,
+        updatedAt,
+        ok: true,
+        warning: 'Armazenamento persistente indisponível neste ambiente; alterações mantidas em memória.',
+      };
+    }
+
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(nextState));
+      recordStorageWriteHealth('ok', null);
       return { revision: nextState.revision, updatedAt, ok: true };
-    } catch {
-      return {
-        revision: state.revision,
-        updatedAt: state.updatedAt,
-        ok: false,
-        error: 'Não foi possível salvar neste aparelho (armazenamento cheio ou indisponível).',
-      };
+    } catch (primaryErr) {
+      const quotaExceeded = isQuotaExceededError(primaryErr);
+      // Fallback 1: store lightweight mirror in localStorage without inline base64 covers
+      try {
+        const { mirror } = buildLightweightLocalStorageMirror(nextState);
+        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(mirror));
+        recordStorageWriteHealth(
+          'degraded',
+          'Capas locais movidas para o IndexedDB para economizar espaço no localStorage.'
+        );
+        return {
+          revision: nextState.revision,
+          updatedAt,
+          ok: true,
+          warning: 'Capas armazenadas exclusivamente no IndexedDB devido ao limite do localStorage.',
+        };
+      } catch (mirrorErr) {
+        const mirrorQuota = quotaExceeded || isQuotaExceededError(mirrorErr);
+        // Fallback 2: if IndexedDB is available, full dataset (up to 5.000+ exemplares) lives safely in IndexedDB
+        if (idbAvailable) {
+          recordStorageWriteHealth(
+            'degraded',
+            'Acervo acima do limite do localStorage (~5 MB); persistência ativa via IndexedDB.'
+          );
+          return {
+            revision: nextState.revision,
+            updatedAt,
+            ok: true,
+            quotaExceeded: mirrorQuota,
+            warning: 'Dados completos salvos no IndexedDB (localStorage atingiu o limite de 5 MB).',
+          };
+        }
+        const errorMsg = mirrorQuota
+          ? 'Espaço de armazenamento local esgotado. Exporte um backup JSON imediatamente e libere espaço.'
+          : 'Não foi possível salvar neste aparelho (armazenamento indisponível).';
+        recordStorageWriteHealth('error', errorMsg);
+        return {
+          revision: state.revision,
+          updatedAt: state.updatedAt,
+          ok: false,
+          quotaExceeded: mirrorQuota,
+          error: errorMsg,
+        };
+      }
     }
   },
 
   resetToSeed(): LibraryState {
     const seed = createSeedState();
+    if (isIndexedDbAvailable()) {
+      void saveLibraryStateToIdb(seed);
+    }
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(seed));
     } catch {
@@ -309,6 +413,7 @@ export const libraryRepository: LibraryRepository = {
       copies: [],
       readingRecords: [],
       books: [],
+      authors: [],
       series: [],
       legacyContents: current.legacyContents ?? [],
       schemaBackups: current.schemaBackups ?? [],
@@ -326,6 +431,9 @@ export const libraryRepository: LibraryRepository = {
           }
         : undefined,
     };
+    if (isIndexedDbAvailable()) {
+      void saveLibraryStateToIdb(next);
+    }
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
     } catch {
@@ -470,6 +578,9 @@ export const libraryRepository: LibraryRepository = {
       if (typeof window !== 'undefined' && window.localStorage) {
         window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
       }
+      if (isIndexedDbAvailable()) {
+        void saveLibraryStateToIdb(next);
+      }
       return { state: next };
     } catch {
       return { error: 'Não foi possível ler o arquivo JSON. Verifique a formatação.' };
@@ -492,6 +603,51 @@ export const libraryRepository: LibraryRepository = {
     return this.importJson(raw);
   },
 };
+
+/**
+ * Safely hydrates a newer/richer LibraryState from IndexedDB (including cover binaries
+ * offloaded from localStorage), OR migrates existing localStorage records into IndexedDB
+ * without ever discarding existing user data.
+ */
+export async function hydrateLibraryFromIndexedDb(
+  currentState: LibraryState
+): Promise<LibraryState | null> {
+  if (!isIndexedDbAvailable()) return null;
+
+  const idbRaw = await loadLibraryStateFromIdb();
+  if (!idbRaw) {
+    // First run with IndexedDB: mirror existing localStorage records into IndexedDB safely
+    if (
+      currentState.copies.length > 0 ||
+      currentState.books.length > 0 ||
+      (currentState.intake?.queue?.length ?? 0) > 0
+    ) {
+      await saveLibraryStateToIdb(currentState);
+    }
+    return null;
+  }
+
+  const migrated = migrateLibraryState(idbRaw);
+  if (!migrated) return null;
+
+  const currentHasIdbPointers =
+    currentState.editions.some((e) => e.coverUrl?.startsWith('idb-cover://')) ||
+    currentState.books.some((b) => b.coverUrl?.startsWith('idb-cover://'));
+
+  const idbIsNewer = (migrated.revision ?? 0) > (currentState.revision ?? 0);
+  const idbHasMoreCopies =
+    migrated.copies.length > currentState.copies.length && currentState.copies.length === 0;
+
+  if (idbIsNewer || idbHasMoreCopies || currentHasIdbPointers) {
+    return migrated;
+  }
+
+  // Otherwise localStorage is equal or newer — sync IndexedDB to match
+  if ((currentState.revision ?? 0) > (migrated.revision ?? 0)) {
+    await saveLibraryStateToIdb(currentState);
+  }
+  return null;
+}
 
 export const SAMPLE_ISBN_CATALOG: Record<
   string,

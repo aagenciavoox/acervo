@@ -90,6 +90,7 @@ const SPECIAL_FLAGS: LibraryPreviewSpecialFlag[] = [
   'todos',
   'sem_capa',
   'sem_localizacao',
+  'sem_classificacao',
   'duas_edicoes',
   'em_serie',
   'revisao',
@@ -176,8 +177,13 @@ export function LibraryView({
   );
 
   const activeChips = useMemo(
-    () => getActiveFilterChips(previewState.filters),
-    [previewState.filters]
+    () =>
+      getActiveFilterChips(previewState.filters, {
+        bookcases,
+        authorsById,
+        seriesById,
+      }),
+    [authorsById, bookcases, previewState.filters, seriesById]
   );
 
   const isImplementedView =

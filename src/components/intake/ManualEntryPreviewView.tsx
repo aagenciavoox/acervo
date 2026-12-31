@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -8,6 +8,8 @@ import {
   Eye,
   ImagePlus,
   ListChecks,
+  Loader2,
+  Search,
   Trash2,
 } from 'lucide-react';
 import { READING_STATUS_SINGULAR, ReadingStatus } from '../../types/library';
@@ -19,20 +21,26 @@ import {
   ManualFormState,
   PUBLICATION_KIND_LABELS,
   PublicationKind,
+  RealLibraryBookSummary,
   createInitialManualForm,
   findManualMatch,
   formatLocationCode,
   getBookcaseByCode,
+  getNextShelfPosition,
   getShelfTheme,
+  isValidBarcodeFormat,
   normalizeBarcodePreservingZeros,
   resetManualFormForNext,
   validateManualForm,
 } from '../../data/intakePreview';
+import { compressImageToDataUrl, lookupBookByIsbn } from '../../lib/bookLookup';
 import { IntakeCoverThumb, PreviewNoticeLine } from './IntakeSessionBar';
 
 interface ManualEntryPreviewViewProps {
   defaults: IntakeSessionDefaults;
   queue: IntakeQueueItem[];
+  realBooks?: RealLibraryBookSummary[];
+  baseCountsByLocation?: Record<string, number>;
   savedCount: number;
   onUpdateDefaults: (next: IntakeSessionDefaults) => void;
   onSaveItem: (
@@ -57,6 +65,8 @@ const KIND_OPTIONS: PublicationKind[] = ['livro', 'gibi', 'revista', 'outro'];
 export function ManualEntryPreviewView({
   defaults,
   queue,
+  realBooks,
+  baseCountsByLocation,
   savedCount,
   onUpdateDefaults,
   onSaveItem,
@@ -71,17 +81,9 @@ export function ManualEntryPreviewView({
   const [matchOpen, setMatchOpen] = useState(false);
   const [viewingExisting, setViewingExisting] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [lookingUpIsbn, setLookingUpIsbn] = useState(false);
   const titleInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const objectUrlRef = useRef<string | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (objectUrlRef.current) {
-        URL.revokeObjectURL(objectUrlRef.current);
-      }
-    };
-  }, []);
 
   const currentBookcase = useMemo(
     () => getBookcaseByCode(form.bookcaseCode),
@@ -90,10 +92,20 @@ export function ManualEntryPreviewView({
 
   const locationCode = formatLocationCode(form.bookcaseCode, form.shelfNumber);
   const shelfTheme = getShelfTheme(form.bookcaseCode, form.shelfNumber);
+  const nextPosition = useMemo(
+    () =>
+      getNextShelfPosition(
+        queue,
+        form.bookcaseCode,
+        form.shelfNumber,
+        baseCountsByLocation ?? {}
+      ),
+    [baseCountsByLocation, form.bookcaseCode, form.shelfNumber, queue]
+  );
 
   const matchedRecord = useMemo(
-    () => findManualMatch(form, queue),
-    [form.isbn, form.title, form.issueNumber, form.author, queue]
+    () => findManualMatch(form, queue, realBooks),
+    [form.isbn, form.title, form.issueNumber, form.author, queue, realBooks]
   );
 
   const setField = <K extends keyof ManualFormState>(key: K, value: ManualFormState[K]) => {
@@ -142,21 +154,53 @@ export function ManualEntryPreviewView({
     });
   };
 
-  const handleLocalCoverUpload = (event: React.ChangeEvent<HTMLInputElement>) => {
+  const handleLocalCoverUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
+    event.target.value = '';
     if (!file) return;
-    if (objectUrlRef.current) {
-      URL.revokeObjectURL(objectUrlRef.current);
+    try {
+      const dataUrl = await compressImageToDataUrl(file);
+      setForm((prev) => ({
+        ...prev,
+        coverMode: 'arquivo',
+        coverUrl: dataUrl,
+        coverFileName: file.name,
+      }));
+    } catch {
+      setFeedback('Não foi possível processar a imagem selecionada.');
     }
-    const url = URL.createObjectURL(file);
-    objectUrlRef.current = url;
+  };
+
+  const handleLookupIsbn = async () => {
+    const clean = normalizeBarcodePreservingZeros(form.isbn);
+    if (!clean || !isValidBarcodeFormat(clean)) {
+      setErrors((prev) => ({
+        ...prev,
+        isbn: 'Informe um ISBN-10 ou ISBN-13 válido para buscar.',
+      }));
+      return;
+    }
+    setLookingUpIsbn(true);
+    setFeedback(null);
+    const result = await lookupBookByIsbn(clean);
+    setLookingUpIsbn(false);
+    if (!result) {
+      setFeedback('ISBN não encontrado automaticamente. Você pode preencher os campos manualmente.');
+      return;
+    }
     setForm((prev) => ({
       ...prev,
-      coverMode: 'arquivo',
-      coverUrl: url,
-      coverFileName: file.name,
+      title: result.title || prev.title,
+      author: result.authorName || prev.author,
+      publisher: result.publisher || prev.publisher,
+      year: result.publicationYear != null ? String(result.publicationYear) : prev.year,
+      pages: result.pages > 0 ? String(result.pages) : prev.pages,
+      language: result.originalLanguage || prev.language,
+      coverMode: result.coverUrl ? 'arquivo' : prev.coverMode,
+      coverUrl: result.coverUrl ?? prev.coverUrl,
+      coverFileName: result.coverUrl ? 'Capa obtida pelo ISBN' : prev.coverFileName,
     }));
-    event.target.value = '';
+    setFeedback(`Dados bibliográficos preenchidos para ISBN ${clean}.`);
   };
 
   const commitSave = (asExtraCopy: boolean) => {
@@ -184,7 +228,7 @@ export function ManualEntryPreviewView({
       bookcaseCode: form.bookcaseCode,
       shelfNumber: form.shelfNumber,
       locationCode,
-      positionOnShelf: null,
+      positionOnShelf: nextPosition,
       readingStatus: form.status,
       status: asExtraCopy ? 'repetido' : 'pronto',
       duplicateKind: asExtraCopy ? matchedRecord?.duplicateKind ?? 'na_biblioteca' : undefined,
@@ -214,10 +258,11 @@ export function ManualEntryPreviewView({
     setPreviewOpen(false);
     setDetailsOpen(false);
 
+    const posTag = `#${String(nextPosition).padStart(2, '0')}`;
     setFeedback(
       form.keepDefaultsOnNext
-        ? `“${savedLabel}” salvo no acervo em ${locationCode}. Próxima ficha manteve ${locationCode} e ${READING_STATUS_SINGULAR[form.status]}.`
-        : `“${savedLabel}” salvo no acervo em ${locationCode}. Campos e padrões reiniciados.`
+        ? `“${savedLabel}” salvo no acervo em ${locationCode} · ${posTag}. Próxima ficha manteve ${locationCode} e ${READING_STATUS_SINGULAR[form.status]}.`
+        : `“${savedLabel}” salvo no acervo em ${locationCode} · ${posTag}. Campos e padrões reiniciados.`
     );
 
     requestAnimationFrame(() => {
@@ -279,7 +324,7 @@ export function ManualEntryPreviewView({
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <span className="font-mono-num text-[12.5px] text-[#1e5641] dark:text-[#6fd1a6] font-medium">
-              {locationCode} · {READING_STATUS_SINGULAR[form.status]}
+              {locationCode} · #{String(nextPosition).padStart(2, '0')} · {READING_STATUS_SINGULAR[form.status]}
             </span>
             {savedCount > 0 && (
               <button
@@ -315,10 +360,10 @@ export function ManualEntryPreviewView({
         </div>
       )}
 
-      {/* Existing edition provisional view */}
+      {/* Existing edition view */}
       {viewingExisting && matchedRecord && (
         <section
-          aria-label="Edição existente encontrada na prévia"
+          aria-label="Edição existente encontrada no acervo"
           className="border border-[#e3e6ea] dark:border-[#26303d] bg-white dark:bg-[#151b23] rounded-[6px] p-5 space-y-4"
         >
           <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#eef0f3] dark:border-[#222b36]">
@@ -347,7 +392,7 @@ export function ManualEntryPreviewView({
             <div className="space-y-1.5 min-w-0">
               <div className="text-[12px] text-[#1e5641] dark:text-[#6fd1a6] font-medium">
                 {matchedRecord.source === 'biblioteca'
-                  ? 'Edição já existente na biblioteca (exemplo)'
+                  ? 'Edição já existente na biblioteca'
                   : 'Registro já adicionado nesta fila'}
               </div>
               <h3 className="font-display text-[22px] font-semibold text-[#121820] dark:text-[#e8edf3]">
@@ -434,7 +479,7 @@ export function ManualEntryPreviewView({
         className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start"
       >
         <div className="lg:col-span-2 border border-[#e3e6ea] dark:border-[#26303d] bg-white dark:bg-[#151b23] rounded-[6px] p-4 sm:p-5 space-y-4">
-          {/* Publication kind + preview quick fill */}
+          {/* Publication kind */}
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-[#eef0f3] dark:border-[#222b36]">
             <div role="radiogroup" aria-label="Tipo de publicação" className="inline-flex flex-wrap gap-1 p-1 rounded-[6px] bg-[#f1f3f5] dark:bg-[#1c2430]">
               {KIND_OPTIONS.map((kind) => {
@@ -498,16 +543,38 @@ export function ManualEntryPreviewView({
               >
                 ISBN <span className="font-normal text-[#6e7887] dark:text-[#8b98a8]">(opcional)</span>
               </label>
-              <input
-                id="manual-isbn"
-                type="text"
-                inputMode="numeric"
-                value={form.isbn}
-                onChange={(e) => setField('isbn', e.target.value)}
-                placeholder="Deixe vazio se não houver"
-                aria-invalid={Boolean(errors.isbn)}
-                className="w-full min-h-[42px] px-3 rounded-[5px] border border-[#d4d9e0] dark:border-[#2e3a48] bg-white dark:bg-[#0e1217] font-mono-num text-[13.5px] text-[#121820] dark:text-[#e8edf3] placeholder:text-[#8a94a3] dark:placeholder:text-[#5e6a7a] focus:outline-none focus:border-[#1e5641] focus-visible:ring-2 focus-visible:ring-[#1e5641]/30"
-              />
+              <div className="flex items-stretch gap-1.5">
+                <input
+                  id="manual-isbn"
+                  type="text"
+                  inputMode="numeric"
+                  value={form.isbn}
+                  onChange={(e) => setField('isbn', e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && form.isbn.trim() && !form.title.trim()) {
+                      e.preventDefault();
+                      void handleLookupIsbn();
+                    }
+                  }}
+                  placeholder="Deixe vazio se não houver"
+                  aria-invalid={Boolean(errors.isbn)}
+                  className="flex-1 min-w-0 min-h-[42px] px-3 rounded-[5px] border border-[#d4d9e0] dark:border-[#2e3a48] bg-white dark:bg-[#0e1217] font-mono-num text-[13.5px] text-[#121820] dark:text-[#e8edf3] placeholder:text-[#8a94a3] dark:placeholder:text-[#5e6a7a] focus:outline-none focus:border-[#1e5641] focus-visible:ring-2 focus-visible:ring-[#1e5641]/30"
+                />
+                <button
+                  type="button"
+                  disabled={lookingUpIsbn || !form.isbn.trim()}
+                  onClick={() => void handleLookupIsbn()}
+                  title="Buscar título, autor e capa automaticamente pelo ISBN"
+                  className="min-h-[42px] px-2.5 rounded-[5px] border border-[#d4d9e0] dark:border-[#2e3a48] bg-[#f7f8f9] dark:bg-[#1c2430] text-[12px] font-medium text-[#1e5641] dark:text-[#6fd1a6] hover:bg-[#eaf2ee] dark:hover:bg-[#1e5641]/25 inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed"
+                >
+                  {lookingUpIsbn ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Search className="w-3.5 h-3.5" />
+                  )}
+                  Buscar
+                </button>
+              </div>
               {errors.isbn && (
                 <p className="mt-1 text-[12px] text-[#8b2635] dark:text-[#f08b97]">{errors.isbn}</p>
               )}

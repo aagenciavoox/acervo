@@ -4,6 +4,7 @@ import {
   ReadingStatus,
   READING_STATUS_SINGULAR,
 } from '../types/library';
+import { OFFICIAL_BOOKCASES_CONFIG } from './officialLocations';
 import type { FullRecordTab } from './fullRecordPreview';
 import type { WorkArcoSessionState } from './arcoClassification';
 
@@ -14,6 +15,7 @@ export type LibraryPreviewSpecialFlag =
   | 'todos'
   | 'sem_capa'
   | 'sem_localizacao'
+  | 'sem_classificacao'
   | 'duas_edicoes'
   | 'em_serie'
   | 'revisao';
@@ -25,6 +27,7 @@ export interface PreviewCatalogItem {
   editionLabel: string; // Ex.: "1ª edição · Capa dura"
   title: string;
   author: string;
+  authorIds?: string[];
   publisher: string;
   publicationYear: number;
   binding: string;
@@ -32,6 +35,7 @@ export interface PreviewCatalogItem {
   currentPage: number;
   isbn: string;
   genre: string;
+  themes?: string[];
   status: ReadingStatus;
   acquisitionType: AcquisitionType;
   locationCode: string | null; // Ex.: "E02-P03" or null ("Sem local")
@@ -41,9 +45,11 @@ export interface PreviewCatalogItem {
   coverUrl: string | null;
   coverScaleClass?: string;
   coverTone: string;
+  seriesId?: string | null;
   seriesLabel?: string | null;
   seriesName?: string | null;
   seriesVolume?: number | null;
+  arcoCode?: string | null;
   awaitingReview?: boolean;
   addedOrder: number; // higher = more recent
   notes?: string;
@@ -55,10 +61,13 @@ export interface LibraryPreviewFilters {
   genre: string;
   bookcaseCode: string;
   flag: LibraryPreviewSpecialFlag;
+  authorId?: string;
+  seriesId?: string;
+  arcoCode?: string;
 }
 
 export interface ActiveFilterChip {
-  key: 'query' | 'status' | 'genre' | 'bookcaseCode' | 'flag';
+  key: 'query' | 'status' | 'genre' | 'bookcaseCode' | 'flag' | 'authorId' | 'seriesId' | 'arcoCode';
   label: string;
   valueLabel: string;
 }
@@ -201,6 +210,7 @@ export const SPECIAL_FLAG_LABELS: Record<LibraryPreviewSpecialFlag, string> = {
   todos: 'Todos os critérios',
   sem_capa: 'Sem capa',
   sem_localizacao: 'Sem local',
+  sem_classificacao: 'Sem classificação',
   duas_edicoes: 'Com mais de uma edição',
   em_serie: 'Em série',
   revisao: 'Aguardando revisão',
@@ -811,10 +821,26 @@ export function filterAndSortPreviewItems(
     if (filters.bookcaseCode && item.bookcaseCode !== filters.bookcaseCode) {
       return false;
     }
+    if (filters.authorId && !(item.authorIds ?? []).includes(filters.authorId)) {
+      return false;
+    }
+    if (filters.seriesId && item.seriesId !== filters.seriesId) {
+      return false;
+    }
+    if (filters.arcoCode) {
+      if (filters.arcoCode === '__unclassified__') {
+        if (item.arcoCode) return false;
+      } else if (item.arcoCode !== filters.arcoCode) {
+        return false;
+      }
+    }
     if (filters.flag === 'sem_capa' && item.hasCover) {
       return false;
     }
     if (filters.flag === 'sem_localizacao' && item.locationCode !== null) {
+      return false;
+    }
+    if (filters.flag === 'sem_classificacao' && item.genre.trim() !== '') {
       return false;
     }
     if (filters.flag === 'duas_edicoes' && (workCounts.get(item.workId) ?? 0) < 2) {
@@ -836,6 +862,9 @@ export function filterAndSortPreviewItems(
           item.copyCode,
           item.isbn,
           item.genre,
+          ...(item.themes ?? []),
+          item.seriesName ?? '',
+          item.arcoCode ?? '',
         ].join(' ')
       );
       if (!haystack.includes(queryNorm)) {
@@ -948,8 +977,18 @@ export function toggleExpandedWorkId(expandedWorkIds: string[], workId: string):
     : [...expandedWorkIds, workId];
 }
 
-export function getActiveFilterChips(filters: LibraryPreviewFilters): ActiveFilterChip[] {
+export function getActiveFilterChips(
+  filters: LibraryPreviewFilters,
+  meta?: {
+    bookcases?: Array<{ code: string; name: string }>;
+    authorsById?: Map<string, { name: string }>;
+    seriesById?: Map<string, { name: string }>;
+  }
+): ActiveFilterChip[] {
   const chips: ActiveFilterChip[] = [];
+  const bookcaseCatalog = meta?.bookcases?.length
+    ? meta.bookcases
+    : OFFICIAL_BOOKCASES_CONFIG;
 
   if (filters.query.trim()) {
     chips.push({
@@ -973,11 +1012,35 @@ export function getActiveFilterChips(filters: LibraryPreviewFilters): ActiveFilt
     });
   }
   if (filters.bookcaseCode) {
-    const bc = PREVIEW_BOOKCASES_LIST.find((b) => b.code === filters.bookcaseCode);
+    const bc = bookcaseCatalog.find((b) => b.code === filters.bookcaseCode);
     chips.push({
       key: 'bookcaseCode',
       label: 'Estante',
       valueLabel: bc ? `${bc.code} · ${bc.name}` : filters.bookcaseCode,
+    });
+  }
+  if (filters.authorId) {
+    const authorName = meta?.authorsById?.get(filters.authorId)?.name;
+    chips.push({
+      key: 'authorId',
+      label: 'Autor',
+      valueLabel: authorName || filters.authorId,
+    });
+  }
+  if (filters.seriesId) {
+    const seriesName = meta?.seriesById?.get(filters.seriesId)?.name;
+    chips.push({
+      key: 'seriesId',
+      label: 'Série',
+      valueLabel: seriesName || filters.seriesId,
+    });
+  }
+  if (filters.arcoCode) {
+    chips.push({
+      key: 'arcoCode',
+      label: 'ARCO',
+      valueLabel:
+        filters.arcoCode === '__unclassified__' ? 'Sem ARCO' : filters.arcoCode,
     });
   }
   if (filters.flag !== 'todos') {
@@ -999,6 +1062,9 @@ export function removeFilterChip(
   if (key === 'status') return { ...filters, status: 'todos' };
   if (key === 'genre') return { ...filters, genre: '' };
   if (key === 'bookcaseCode') return { ...filters, bookcaseCode: '' };
+  if (key === 'authorId') return { ...filters, authorId: undefined };
+  if (key === 'seriesId') return { ...filters, seriesId: undefined };
+  if (key === 'arcoCode') return { ...filters, arcoCode: undefined };
   return { ...filters, flag: 'todos' };
 }
 
@@ -1021,11 +1087,20 @@ export function applyDashboardPresetToPreview(
   if (preset.genre) {
     nextFilters.genre = preset.genre;
   }
+  if (preset.authorId) {
+    nextFilters.authorId = preset.authorId;
+  }
+  if (preset.seriesId) {
+    nextFilters.seriesId = preset.seriesId;
+  }
+  if (preset.arcoCode) {
+    nextFilters.arcoCode = preset.arcoCode;
+  }
   if (preset.bookcaseId) {
-    const match = preset.bookcaseId.match(/e0?(\d+)/i);
+    const match = preset.bookcaseId.match(/(?:est-|e)0?(\d+)/i);
     if (match) {
       const code = `E${match[1].padStart(2, '0')}`;
-      if (PREVIEW_BOOKCASES_LIST.some((b) => b.code === code)) {
+      if (OFFICIAL_BOOKCASES_CONFIG.some((b) => b.code === code)) {
         nextFilters.bookcaseCode = code;
       }
     }
@@ -1033,6 +1108,7 @@ export function applyDashboardPresetToPreview(
   if (preset.flag) {
     if (preset.flag === 'sem_capa') nextFilters.flag = 'sem_capa';
     else if (preset.flag === 'sem_localizacao') nextFilters.flag = 'sem_localizacao';
+    else if (preset.flag === 'sem_classificacao') nextFilters.flag = 'sem_classificacao';
     else if (preset.flag === 'duplicados') nextFilters.flag = 'duas_edicoes';
     else if (preset.flag === 'revisao') nextFilters.flag = 'revisao';
     else if (preset.flag === 'em_series') nextFilters.flag = 'em_serie';

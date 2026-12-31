@@ -3,6 +3,7 @@ import {
   Book,
   Bookcase,
   Continent,
+  Copy,
   ETHNIC_LABELS,
   EthnicIdentity,
   GENDER_LABELS,
@@ -141,6 +142,36 @@ export interface ContentMetrics {
   contentPotential: Book[];
 }
 
+export type PendingTier = 'correcao' | 'bibliografico' | 'opcional';
+
+export type PendingReasonCode =
+  | 'awaiting_review'
+  | 'missing_location'
+  | 'missing_title'
+  | 'missing_classification'
+  | 'missing_author'
+  | 'missing_publisher'
+  | 'missing_year'
+  | 'missing_pages'
+  | 'missing_cover'
+  | 'missing_physical_dimensions'
+  | 'optional_duplicate_check';
+
+export interface PendingReason {
+  code: PendingReasonCode;
+  tier: PendingTier;
+  label: string;
+}
+
+export interface PendingCopyRow {
+  book: Book;
+  highestTier: PendingTier;
+  corrections: PendingReason[];
+  bibliographicGaps: PendingReason[];
+  optionalSuggestions: PendingReason[];
+  allReasons: PendingReason[];
+}
+
 export interface PendingMetrics {
   missingCover: Book[];
   missingClassification: Book[];
@@ -148,6 +179,23 @@ export interface PendingMetrics {
   incompleteAuthors: Author[];
   possibleDuplicates: Array<{ workKey: string; title: string; books: Book[] }>;
   awaitingReview: Book[];
+  /** Unified single row per exemplar grouping all its reasons across the 3 tiers */
+  groupedCopies: PendingCopyRow[];
+  /** Copies that require mandatory correction (awaiting review, missing location, missing title) */
+  correctionRows: PendingCopyRow[];
+  /** Copies with incomplete bibliographic metadata (genre, author, publisher, year, pages) */
+  bibliographicRows: PendingCopyRow[];
+  /** Copies with optional enrichment suggestions (cover, physical dimensions, duplicate check) */
+  optionalRows: PendingCopyRow[];
+  /** Authors with optional biographical or diversity data still unfilled */
+  optionalAuthors: Author[];
+  /** Unique copies needing mandatory correction */
+  mandatoryCount: number;
+  /** Unique copies with incomplete bibliographic information */
+  bibliographicCount: number;
+  /** Optional enrichment suggestions (copies + optional author profiles) */
+  optionalCount: number;
+  /** Mandatory pending count (never inflated by optional cover, dimensions, bio, or diversity) */
   totalPendingItems: number;
 }
 
@@ -265,9 +313,11 @@ export function computeAnalytics(
   books: Book[],
   authors: Author[],
   seriesList: Series[],
-  bookcases: Bookcase[]
+  bookcases: Bookcase[],
+  copies: Copy[] = []
 ): CollectionAnalytics {
   const authorsById = new Map<string, Author>(authors.map((a) => [a.id, a]));
+  const copiesById = new Map<string, Copy>(copies.map((c) => [c.id, c]));
 
   // 1. Overview
   const distinctWorkKeys = new Set(books.map((b) => b.workKey || normalizeText(b.title)));
@@ -689,18 +739,166 @@ export function computeAnalytics(
     contentPotential,
   };
 
-  // 9. Pendências de organização
+  // 9. Pendências de organização (3 níveis distintos, 1 linha agrupada por exemplar)
   const missingCover = books.filter((b) => !b.hasCover);
   const missingClassification = books.filter((b) => !b.genre?.trim());
   const missingLocation = unassignedBooks;
   const awaitingReview = books.filter((b) => b.awaitingReview);
-  const totalPendingItems =
-    missingCover.length +
-    missingClassification.length +
-    missingLocation.length +
-    authorsWithIncompleteInfo.length +
-    duplicateGroups.length +
-    awaitingReview.length;
+
+  const duplicateBookIds = new Set<string>();
+  for (const group of duplicateGroups) {
+    for (const b of group.books) {
+      duplicateBookIds.add(b.id);
+    }
+  }
+
+  const unassignedIdSet = new Set(unassignedBooks.map((b) => b.id));
+  const groupedCopies: PendingCopyRow[] = [];
+
+  for (const book of books) {
+    const corrections: PendingReason[] = [];
+    const bibliographicGaps: PendingReason[] = [];
+    const optionalSuggestions: PendingReason[] = [];
+
+    // Nível 1: Problemas que precisam de correção (obrigatórios)
+    if (book.awaitingReview) {
+      corrections.push({
+        code: 'awaiting_review',
+        tier: 'correcao',
+        label: 'Aguardando revisão (ISBN/cadastro)',
+      });
+    }
+    if (unassignedIdSet.has(book.id)) {
+      corrections.push({
+        code: 'missing_location',
+        tier: 'correcao',
+        label: 'Sem localização física',
+      });
+    }
+    if (!book.title?.trim()) {
+      corrections.push({
+        code: 'missing_title',
+        tier: 'correcao',
+        label: 'Sem título',
+      });
+    }
+
+    // Nível 2: Informações bibliográficas incompletas
+    if (!book.genre?.trim()) {
+      bibliographicGaps.push({
+        code: 'missing_classification',
+        tier: 'bibliografico',
+        label: 'Sem gênero/classificação',
+      });
+    }
+    const hasValidAuthor =
+      book.authorIds.length > 0 &&
+      book.authorIds.some((id) => {
+        const a = authorsById.get(id);
+        if (!a || !a.name.trim()) return false;
+        const norm = normalizeText(a.name);
+        return norm !== 'autor nao informado' && norm !== 'autor desconhecido';
+      });
+    if (!hasValidAuthor) {
+      bibliographicGaps.push({
+        code: 'missing_author',
+        tier: 'bibliografico',
+        label: 'Autor não informado',
+      });
+    }
+    const normPublisher = normalizeText(book.publisher || '');
+    if (
+      !normPublisher ||
+      normPublisher === 'nao informada' ||
+      normPublisher === 'editora nao informada'
+    ) {
+      bibliographicGaps.push({
+        code: 'missing_publisher',
+        tier: 'bibliografico',
+        label: 'Sem editora',
+      });
+    }
+    if (!book.publicationYear || book.publicationYear <= 0) {
+      bibliographicGaps.push({
+        code: 'missing_year',
+        tier: 'bibliografico',
+        label: 'Sem ano de publicação',
+      });
+    }
+    if (!book.pages || book.pages <= 0) {
+      bibliographicGaps.push({
+        code: 'missing_pages',
+        tier: 'bibliografico',
+        label: 'Sem nº de páginas',
+      });
+    }
+
+    // Nível 3: Sugestões opcionais de enriquecimento (nunca obrigatórias)
+    if (!book.hasCover) {
+      optionalSuggestions.push({
+        code: 'missing_cover',
+        tier: 'opcional',
+        label: 'Sem capa',
+      });
+    }
+    const copyEntity = copiesById.get(book.id);
+    if (copyEntity && !copyEntity.spineThicknessMm) {
+      optionalSuggestions.push({
+        code: 'missing_physical_dimensions',
+        tier: 'opcional',
+        label: 'Sem medidas físicas',
+      });
+    }
+    if (duplicateBookIds.has(book.id)) {
+      optionalSuggestions.push({
+        code: 'optional_duplicate_check',
+        tier: 'opcional',
+        label: 'Mais de um exemplar da mesma obra',
+      });
+    }
+
+    const allReasons = [...corrections, ...bibliographicGaps, ...optionalSuggestions];
+    if (allReasons.length > 0) {
+      const highestTier: PendingTier =
+        corrections.length > 0
+          ? 'correcao'
+          : bibliographicGaps.length > 0
+            ? 'bibliografico'
+            : 'opcional';
+      groupedCopies.push({
+        book,
+        highestTier,
+        corrections,
+        bibliographicGaps,
+        optionalSuggestions,
+        allReasons,
+      });
+    }
+  }
+
+  const tierRank: Record<PendingTier, number> = {
+    correcao: 0,
+    bibliografico: 1,
+    opcional: 2,
+  };
+  groupedCopies.sort(
+    (a, b) =>
+      tierRank[a.highestTier] - tierRank[b.highestTier] ||
+      b.corrections.length - a.corrections.length ||
+      b.bibliographicGaps.length - a.bibliographicGaps.length ||
+      a.book.title.localeCompare(b.book.title, 'pt-BR')
+  );
+
+  const correctionRows = groupedCopies.filter((row) => row.corrections.length > 0);
+  const bibliographicRows = groupedCopies.filter((row) => row.bibliographicGaps.length > 0);
+  const optionalRows = groupedCopies.filter((row) => row.optionalSuggestions.length > 0);
+  const optionalAuthors = authorsWithIncompleteInfo;
+
+  const mandatoryCount = correctionRows.length;
+  const bibliographicCount = bibliographicRows.length;
+  const optionalCount = optionalRows.length + optionalAuthors.length;
+  // Pendências obrigatórias nunca são infladas por capa, medidas físicas, biografia ou diversidade
+  const totalPendingItems = mandatoryCount;
 
   const pending: PendingMetrics = {
     missingCover,
@@ -709,6 +907,14 @@ export function computeAnalytics(
     incompleteAuthors: authorsWithIncompleteInfo,
     possibleDuplicates: duplicateGroups,
     awaitingReview,
+    groupedCopies,
+    correctionRows,
+    bibliographicRows,
+    optionalRows,
+    optionalAuthors,
+    mandatoryCount,
+    bibliographicCount,
+    optionalCount,
     totalPendingItems,
   };
 

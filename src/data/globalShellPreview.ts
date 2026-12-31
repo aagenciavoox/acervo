@@ -359,13 +359,30 @@ export function searchGlobalIndex(
   const seenBookKeys = new Set<string>();
 
   for (const b of sources.books) {
-    const loc = getShelfLocationLabel(b, sources.bookcases);
+    const bc = b.bookcaseId
+      ? sources.bookcases.find((item) => item.id === b.bookcaseId) ?? null
+      : null;
+    const sh =
+      bc && b.shelfId ? bc.shelves.find((item) => item.id === b.shelfId) ?? null : null;
+    const officialLoc =
+      bc && sh ? `${bc.code}-P${String(sh.number).padStart(2, '0')}` : null;
+    const loc = officialLoc ?? getShelfLocationLabel(b, sources.bookcases);
     const authorNames = getAuthorNames(b, sources.authorsById);
     const seriesName = b.seriesId
       ? sources.seriesList.find((s) => s.id === b.seriesId)?.name ?? ''
       : '';
     const hit = matchesTextOrIsbn(
-      [b.title, authorNames, b.publisher, b.genre, b.arcoCode ?? '', b.themes.join(' '), loc, seriesName],
+      [
+        b.title,
+        authorNames,
+        b.publisher,
+        b.genre,
+        b.arcoCode ?? '',
+        b.themes.join(' '),
+        loc,
+        getShelfLocationLabel(b, sources.bookcases),
+        seriesName,
+      ],
       b.isbn
     );
     if (hit) {

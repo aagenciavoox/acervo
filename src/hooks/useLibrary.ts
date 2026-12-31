@@ -29,6 +29,17 @@ import {
   splitIsbn,
 } from '../lib/dataModel';
 import { computeArcoOverview, getLegacyContentsSummary } from '../lib/explore';
+import {
+  StorageDiagnostics,
+  clearIsbnCache,
+  getStorageDiagnostics,
+} from '../lib/localDb';
+import { hydrateLibraryFromIndexedDb } from '../data/repository';
+import {
+  getNextPositionForShelfId,
+  moveCopyPositionOnShelf,
+  resolveAssignedShelfPosition,
+} from '../lib/shelfPositioning';
 
 export type SaveStatus = 'saved_local' | 'saving' | 'error';
 
@@ -71,6 +82,7 @@ export interface RelationalBookPayload
   abandonmentReason?: string;
   personalExperience?: string;
   experienceTags?: string[];
+  fieldProvenance?: Record<string, { source: string; sourceLabel: string; fetchedAt: string }>;
 }
 
 function makeId(prefix: string): string {
@@ -135,6 +147,7 @@ export function useLibrary() {
   const [state, setState] = useState<LibraryState>(() => libraryRepository.load());
   const [saveStatus, setSaveStatus] = useState<SaveStatus>('saved_local');
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [storageDiagnostics, setStorageDiagnostics] = useState<StorageDiagnostics | null>(null);
   const [toast, setToast] = useState<{ id: number; message: string; tone?: 'info' | 'error' } | null>(null);
 
   const showToast = useCallback((message: string, tone: 'info' | 'error' = 'info') => {
@@ -144,6 +157,36 @@ export function useLibrary() {
       setToast((prev) => (prev && prev.id === id ? null : prev));
     }, 3200);
   }, []);
+
+  // Hydrate richer IndexedDB state or migrate existing localStorage records into IndexedDB safely
+  useEffect(() => {
+    let active = true;
+    hydrateLibraryFromIndexedDb(state)
+      .then((hydrated) => {
+        if (!active || !hydrated) return;
+        setState(hydrated);
+      })
+      .catch(() => {
+        // Keep synchronous localStorage state safely
+      });
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const refreshStorageDiagnostics = useCallback(() => {
+    getStorageDiagnostics(state)
+      .then((diag) => setStorageDiagnostics(diag))
+      .catch(() => {});
+  }, [state]);
+
+  const clearLookupCache = useCallback(async () => {
+    await clearIsbnCache();
+    const diag = await getStorageDiagnostics(state);
+    setStorageDiagnostics(diag);
+    showToast('Cache de consultas ISBN limpo. Nenhum livro foi alterado.');
+  }, [showToast, state]);
 
   // Apply theme class to document root
   useEffect(() => {
@@ -163,7 +206,7 @@ export function useLibrary() {
         const result = libraryRepository.save(next);
         if (result.ok) {
           setSaveStatus('saved_local');
-          setSaveError(null);
+          setSaveError(result.warning ?? null);
           if (toastMessage) showToast(toastMessage);
           return { ...next, revision: result.revision, updatedAt: result.updatedAt };
         }
@@ -177,8 +220,9 @@ export function useLibrary() {
   );
 
   const analytics = useMemo(
-    () => computeAnalytics(state.books, state.authors, state.series, state.bookcases),
-    [state.books, state.authors, state.series, state.bookcases]
+    () =>
+      computeAnalytics(state.books, state.authors, state.series, state.bookcases, state.copies),
+    [state.books, state.authors, state.series, state.bookcases, state.copies]
   );
 
   const entityCounts = useMemo(() => getEntityCounts(state), [state]);
@@ -333,11 +377,29 @@ export function useLibrary() {
 
             const nextCopies = prev.copies.map((c) => {
               if (c.id !== existingCopy.id) return c;
+              const nextShelfId = payload.shelfId ?? null;
+              const shelfChanged = nextShelfId !== c.shelfId;
+              const nextPosition = !nextShelfId
+                ? null
+                : payload.shelfPosition !== undefined && payload.shelfPosition !== null
+                ? payload.shelfPosition
+                : shelfChanged
+                ? resolveAssignedShelfPosition(
+                    prev.copies.filter((other) => other.id !== c.id),
+                    nextShelfId,
+                    null
+                  )
+                : c.shelfPosition ??
+                  resolveAssignedShelfPosition(
+                    prev.copies.filter((other) => other.id !== c.id),
+                    nextShelfId,
+                    null
+                  );
               return {
                 ...c,
                 bookcaseId: payload.bookcaseId ?? null,
-                shelfId: payload.shelfId ?? null,
-                shelfPosition: payload.shelfPosition !== undefined ? payload.shelfPosition : c.shelfPosition,
+                shelfId: nextShelfId,
+                shelfPosition: nextPosition,
                 spineThicknessMm: payload.spineThicknessMm !== undefined ? payload.spineThicknessMm : c.spineThicknessMm,
                 condition: payload.condition ?? c.condition,
                 acquisitionDate: payload.acquisitionDate || c.acquisitionDate,
@@ -474,17 +536,23 @@ export function useLibrary() {
             coverTone: payload.coverTone || '#2c4a3e',
             hasCover: payload.hasCover,
             barcode: payload.barcode?.trim() || isbn13 || isbn10 || undefined,
+            fieldProvenance: payload.fieldProvenance,
           };
           nextEditions = [targetEdition, ...nextEditions];
         }
 
         const newCopyId = makeId('bk');
+        const assignedPosition = resolveAssignedShelfPosition(
+          prev.copies,
+          payload.shelfId,
+          payload.shelfPosition
+        );
         const newCopy: Copy = {
           id: newCopyId,
           editionId: targetEdition.id,
           bookcaseId: payload.bookcaseId ?? null,
           shelfId: payload.shelfId ?? null,
-          shelfPosition: payload.shelfPosition ?? null,
+          shelfPosition: assignedPosition,
           spineThicknessMm: payload.spineThicknessMm ?? null,
           condition: payload.condition ?? 'novo',
           acquisitionDate: payload.acquisitionDate || today,
@@ -542,7 +610,7 @@ export function useLibrary() {
           readingRecords: [newReading, ...prev.readingRecords],
           notifications: appendRealNotification(prev, {
             title: payload.linkToEditionId ? 'Exemplar adicional cadastrado' : 'Livro cadastrado',
-            context: `${payload.title.trim()} · ${locLabel}${payload.awaitingReview ? ' (aguardando revisão)' : ''}`,
+            context: `${payload.title.trim()} · ${locLabel}${assignedPosition ? ` · #${String(assignedPosition).padStart(2, '0')}` : ''}${payload.awaitingReview ? ' (aguardando revisão)' : ''}`,
             action: targetBc && targetSh
               ? {
                   kind: 'ver_prateleira',
@@ -566,6 +634,7 @@ export function useLibrary() {
       options?: {
         bookcaseId?: string | null;
         shelfId?: string | null;
+        shelfPosition?: number | null;
         condition?: CopyCondition;
         acquisitionType?: Copy['acquisitionType'];
         acquisitionDate?: string;
@@ -577,14 +646,28 @@ export function useLibrary() {
       commitState((prev) => {
         const edition = prev.editions.find((e) => e.id === editionId);
         if (!edition) return prev;
+        const work = prev.works.find((w) => w.id === edition.workId);
         const today = new Date().toISOString().slice(0, 10);
         const copyId = makeId('cp');
+        const targetBc = options?.bookcaseId
+          ? prev.bookcases.find((bc) => bc.id === options.bookcaseId)
+          : undefined;
+        const targetSh = targetBc?.shelves.find((s) => s.id === options?.shelfId);
+        const locLabel =
+          targetBc && targetSh
+            ? `${targetBc.code}-P${String(targetSh.number).padStart(2, '0')}`
+            : 'Sem local';
+        const assignedPosition = resolveAssignedShelfPosition(
+          prev.copies,
+          options?.shelfId,
+          options?.shelfPosition
+        );
         const newCopy: Copy = {
           id: copyId,
           editionId: edition.id,
           bookcaseId: options?.bookcaseId ?? null,
           shelfId: options?.shelfId ?? null,
-          shelfPosition: null,
+          shelfPosition: assignedPosition,
           spineThicknessMm: null,
           condition: options?.condition ?? 'bom',
           acquisitionDate: options?.acquisitionDate || today,
@@ -602,6 +685,19 @@ export function useLibrary() {
         return syncBooks({
           ...prev,
           copies: [newCopy, ...prev.copies],
+          notifications: appendRealNotification(prev, {
+            title: 'Exemplar adicional cadastrado',
+            context: `${work?.title ?? 'Obra'} · ${locLabel}`,
+            action:
+              targetBc && targetSh
+                ? {
+                    kind: 'ver_prateleira',
+                    label: 'Ver prateleira',
+                    bookcaseCode: targetBc.code,
+                    shelfNumber: targetSh.number,
+                  }
+                : { kind: 'abrir_biblioteca', label: 'Ver biblioteca' },
+          }),
         });
       }, 'Exemplar adicional vinculado à edição.');
     },
@@ -950,11 +1046,29 @@ export function useLibrary() {
           const locLabel = bc && sh
             ? `${bc.code}-P${String(sh.number).padStart(2, '0')}`
             : 'Sem local';
+
+          let nextPos = 0;
+          if (bookcaseId && shelfId) {
+            const baseNext = getNextPositionForShelfId(
+              prev.copies.filter((c) => !idSet.has(c.id)),
+              shelfId
+            );
+            nextPos = (baseNext ?? 1) - 1;
+          }
+
           return syncBooks({
             ...prev,
-            copies: prev.copies.map((c) =>
-              idSet.has(c.id) ? { ...c, bookcaseId, shelfId } : c
-            ),
+            copies: prev.copies.map((c) => {
+              if (!idSet.has(c.id)) return c;
+              if (!bookcaseId || !shelfId) {
+                return { ...c, bookcaseId: null, shelfId: null, shelfPosition: null };
+              }
+              if (c.bookcaseId === bookcaseId && c.shelfId === shelfId) {
+                return c;
+              }
+              nextPos += 1;
+              return { ...c, bookcaseId, shelfId, shelfPosition: nextPos };
+            }),
             notifications: appendRealNotification(prev, {
               title: bookIds.length === 1 ? 'Livro realocado' : `${bookIds.length} livros realocados`,
               context: `Destino: ${locLabel}`,
@@ -973,6 +1087,19 @@ export function useLibrary() {
           ? 'Livro realocado.'
           : `${bookIds.length} livros realocados.`
       );
+    },
+    [commitState]
+  );
+
+  const reorderShelfBook = useCallback(
+    (shelfId: string, copyId: string, target: 'up' | 'down' | number) => {
+      commitState((prev) => {
+        const nextCopies = moveCopyPositionOnShelf(prev.copies, shelfId, copyId, target);
+        return syncBooks({
+          ...prev,
+          copies: nextCopies,
+        });
+      }, 'Ordem física da prateleira atualizada.');
     },
     [commitState]
   );
@@ -1441,6 +1568,9 @@ export function useLibrary() {
     availableGenres,
     saveStatus,
     saveError,
+    storageDiagnostics,
+    refreshStorageDiagnostics,
+    clearLookupCache,
     toast,
     showToast,
     upsertBook,
@@ -1455,6 +1585,7 @@ export function useLibrary() {
     addProgressEntry,
     patchBook,
     relocateBooks,
+    reorderShelfBook,
     bulkAddBooks,
     upsertAuthor,
     upsertSeries,

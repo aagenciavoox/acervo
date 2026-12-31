@@ -8,6 +8,8 @@ import {
   MapPin,
   Pause,
   Play,
+  Plus,
+  RefreshCw,
   Repeat,
   Save,
   ScanBarcode,
@@ -27,7 +29,7 @@ import {
   getNextShelfPosition,
   getShelfTheme,
 } from '../../data/intakePreview';
-import { PreviewNoticeLine } from './IntakeSessionBar';
+import { IntakeCoverThumb, PreviewNoticeLine } from './IntakeSessionBar';
 
 interface ContinuousReaderPreviewViewProps {
   defaults: IntakeSessionDefaults;
@@ -45,6 +47,10 @@ interface ContinuousReaderPreviewViewProps {
   onSaveReadyToLibrary: () => void;
   onToggleDuplicateResolution?: (itemId: string) => void;
   onSavePendingToLibrary?: () => void;
+  onSaveSinglePending?: (itemId: string) => void;
+  onAddManualBookInSequence?: (input: { title: string; author?: string }) => void;
+  onRetryFailedLookups?: () => void;
+  onOpenManualEntry?: () => void;
   onOpenQueue: () => void;
   onBack: () => void;
   onOpenLegacyScanner: () => void;
@@ -68,9 +74,17 @@ function renderOutcomeLabel(item: IntakeQueueItem) {
       spin: true,
     };
   }
+  if (item.lookupStatus === 'service_unavailable') {
+    return {
+      text: 'Serviço indisponível (reprocessar)',
+      cls: 'text-[#9a6700] dark:text-[#e8b454]',
+      Icon: AlertCircle,
+      spin: false,
+    };
+  }
   if (item.status === 'pronto') {
     return {
-      text: 'Aceito',
+      text: item.code ? 'Aceito' : 'Aceito (sem ISBN)',
       cls: 'text-[#1e5641] dark:text-[#6fd1a6]',
       Icon: CheckCircle2,
       spin: false,
@@ -91,7 +105,7 @@ function renderOutcomeLabel(item: IntakeQueueItem) {
     return {
       text:
         item.lookupStatus === 'not_found'
-          ? 'Não encontrado (preencher)'
+          ? 'ISBN não encontrado'
           : 'Pendente (sem título)',
       cls: 'text-[#2e5a88] dark:text-[#7db0e0]',
       Icon: AlertCircle,
@@ -139,6 +153,10 @@ export function ContinuousReaderPreviewView({
   onSaveReadyToLibrary,
   onToggleDuplicateResolution,
   onSavePendingToLibrary,
+  onSaveSinglePending,
+  onAddManualBookInSequence,
+  onRetryFailedLookups,
+  onOpenManualEntry,
   onOpenQueue,
   onBack,
   onOpenLegacyScanner,
@@ -146,8 +164,12 @@ export function ContinuousReaderPreviewView({
   const [inputValue, setInputValue] = useState('');
   const [isInputFocused, setIsInputFocused] = useState(false);
   const [shelfSwapOpen, setShelfSwapOpen] = useState(false);
+  const [inlineNoIsbnOpen, setInlineNoIsbnOpen] = useState(false);
+  const [inlineNoIsbnTitle, setInlineNoIsbnTitle] = useState('');
+  const [inlineNoIsbnAuthor, setInlineNoIsbnAuthor] = useState('');
   const scanInputRef = useRef<HTMLInputElement>(null);
   const bookcaseSelectRef = useRef<HTMLSelectElement>(null);
+  const inlineTitleRef = useRef<HTMLInputElement>(null);
 
   const awaitingShelf = Boolean(defaults.awaitingShelf);
 
@@ -182,10 +204,24 @@ export function ContinuousReaderPreviewView({
     [queue]
   );
 
+  const latestReaderItem = readerItems.length > 0 ? readerItems[readerItems.length - 1] : null;
+
   const readyToSaveCount = useMemo(
     () =>
-      readerItems.filter((i) => i.status === 'pronto' && i.lookupStatus !== 'loading')
-        .length,
+      readerItems.filter(
+        (i) =>
+          i.lookupStatus !== 'loading' &&
+          (i.status === 'pronto' ||
+            (i.status === 'repetido' && i.duplicateResolution === 'outro_exemplar'))
+      ).length,
+    [readerItems]
+  );
+
+  const failedLookupCount = useMemo(
+    () =>
+      readerItems.filter(
+        (i) => i.lookupStatus === 'service_unavailable'
+      ).length,
     [readerItems]
   );
 
@@ -203,15 +239,55 @@ export function ContinuousReaderPreviewView({
     return { aceitos, consultando, repetidos, pendentes };
   }, [readerItems]);
 
-  // Mantém foco automático no leitor sempre que a sessão estiver ativa e nenhum modal aberto
+  // Mantém foco automático no leitor sempre que a sessão estiver ativa e nenhum modal/form inline aberto
   useEffect(() => {
-    if (!anyModalOpen && !paused) {
+    if (!anyModalOpen && !paused && !inlineNoIsbnOpen) {
       const id = requestAnimationFrame(() => {
         scanInputRef.current?.focus();
       });
       return () => cancelAnimationFrame(id);
     }
-  }, [anyModalOpen, paused, defaults.bookcaseCode, defaults.shelfNumber, awaitingShelf]);
+  }, [
+    anyModalOpen,
+    paused,
+    inlineNoIsbnOpen,
+    defaults.bookcaseCode,
+    defaults.shelfNumber,
+    awaitingShelf,
+    readerItems.length,
+  ]);
+
+  // Se o foco sair do campo (ex.: clique em botão ou área vazia), redireciona automaticamente a entrada do leitor USB
+  useEffect(() => {
+    if (anyModalOpen || paused) return;
+    const onGlobalKeyDown = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const target = event.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (
+        target === scanInputRef.current ||
+        tag === 'input' ||
+        tag === 'textarea' ||
+        tag === 'select' ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+      if (event.key.length === 1) {
+        scanInputRef.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', onGlobalKeyDown);
+    return () => window.removeEventListener('keydown', onGlobalKeyDown);
+  }, [anyModalOpen, paused]);
+
+  const keepScannerFocused = () => {
+    if (!paused && !anyModalOpen) {
+      requestAnimationFrame(() => {
+        scanInputRef.current?.focus();
+      });
+    }
+  };
 
   const refocusScanner = () => {
     if (paused) {
@@ -252,6 +328,7 @@ export function ContinuousReaderPreviewView({
       shelfNumber: validShelf,
       awaitingShelf: false,
     });
+    keepScannerFocused();
   };
 
   const handleShelfChange = (newShelf: number) => {
@@ -260,6 +337,7 @@ export function ContinuousReaderPreviewView({
       shelfNumber: newShelf,
       awaitingShelf: false,
     });
+    keepScannerFocused();
   };
 
   const handleStatusChange = (newStatus: ReadingStatus) => {
@@ -267,6 +345,7 @@ export function ContinuousReaderPreviewView({
       ...defaults,
       status: newStatus,
     });
+    keepScannerFocused();
   };
 
   const readyToScan = isInputFocused && !paused && !anyModalOpen;
@@ -308,7 +387,10 @@ export function ContinuousReaderPreviewView({
           <div className="flex flex-wrap xl:flex-nowrap items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={onToggleSound}
+              onClick={() => {
+                onToggleSound();
+                keepScannerFocused();
+              }}
               aria-pressed={soundEnabled}
               title={soundEnabled ? 'Silenciar sinais sonoros' : 'Ativar sinais sonoros'}
               className="min-h-[38px] px-3 rounded-[5px] border border-[#e3e6ea] dark:border-[#2a3441] bg-white dark:bg-[#151b23] text-[12.5px] font-medium text-[#121820] dark:text-[#e8edf3] hover:bg-[#f4f5f7] dark:hover:bg-[#1c2430] inline-flex items-center gap-1.5 whitespace-nowrap focus:outline-none focus-visible:ring-2 focus-visible:ring-[#1e5641]/40"
@@ -355,10 +437,27 @@ export function ContinuousReaderPreviewView({
               Trocar prateleira
             </button>
 
+            {failedLookupCount > 0 && onRetryFailedLookups && (
+              <button
+                type="button"
+                onClick={() => {
+                  onRetryFailedLookups();
+                  keepScannerFocused();
+                }}
+                className="min-h-[38px] px-3 rounded-[5px] border border-[#b47b1e]/50 bg-[#fef6e4] dark:bg-[#5e4200]/25 text-[#9a6700] dark:text-[#e8b454] hover:opacity-90 text-[12.5px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap focus:outline-none focus-visible:ring-2 focus-visible:ring-[#b47b1e]/40"
+              >
+                <RefreshCw className="w-4 h-4" />
+                Reprocessar falhas ({failedLookupCount})
+              </button>
+            )}
+
             {readyToSaveCount > 0 && (
               <button
                 type="button"
-                onClick={onSaveReadyToLibrary}
+                onClick={() => {
+                  onSaveReadyToLibrary();
+                  keepScannerFocused();
+                }}
                 className="min-h-[38px] px-3 rounded-[5px] border border-[#1e5641] bg-[#eaf2ee] dark:bg-[#1e5641]/25 text-[#1e5641] dark:text-[#6fd1a6] hover:bg-[#dcebe3] dark:hover:bg-[#1e5641]/35 text-[12.5px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap focus:outline-none focus-visible:ring-2 focus-visible:ring-[#1e5641]/40"
               >
                 <Save className="w-4 h-4" />
@@ -611,16 +710,109 @@ export function ContinuousReaderPreviewView({
           <span>
             Alfanumérico CODE 128 · zeros iniciais e hífens preservados · etiquetas nunca viram livro.
           </span>
-          <button
-            type="button"
-            onClick={onUndoLast}
-            disabled={readerItems.length === 0}
-            className="min-h-[34px] px-2.5 inline-flex items-center gap-1.5 rounded-[4px] text-[12.5px] font-medium text-[#4e5968] dark:text-[#a7b1bf] hover:text-[#121820] dark:hover:text-[#e8edf3] hover:bg-[#f4f5f7] dark:hover:bg-[#1c2430] disabled:opacity-40 disabled:cursor-not-allowed"
-          >
-            <Undo2 className="w-3.5 h-3.5" />
-            Desfazer último livro
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {onAddManualBookInSequence && (
+              <button
+                type="button"
+                disabled={paused || awaitingShelf}
+                onClick={() => {
+                  setInlineNoIsbnOpen((v) => {
+                    const next = !v;
+                    if (next) {
+                      requestAnimationFrame(() => inlineTitleRef.current?.focus());
+                    } else {
+                      keepScannerFocused();
+                    }
+                    return next;
+                  });
+                }}
+                className="min-h-[34px] px-2.5 inline-flex items-center gap-1.5 rounded-[4px] border border-[#1e5641]/40 bg-[#eaf2ee]/60 dark:bg-[#1e5641]/20 text-[12.5px] font-medium text-[#1e5641] dark:text-[#6fd1a6] hover:bg-[#dcebe3] dark:hover:bg-[#1e5641]/30 disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Sem ISBN nesta posição{nextPosition ? ` (#${String(nextPosition).padStart(2, '0')})` : ''}
+              </button>
+            )}
+            {onOpenManualEntry && (
+              <button
+                type="button"
+                onClick={onOpenManualEntry}
+                className="min-h-[34px] px-2.5 inline-flex items-center gap-1.5 rounded-[4px] border border-[#e3e6ea] dark:border-[#2a3441] text-[12.5px] font-medium text-[#4e5968] dark:text-[#a7b1bf] hover:text-[#1e5641] dark:hover:text-[#6fd1a6]"
+              >
+                Ficha manual completa
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                onUndoLast();
+                keepScannerFocused();
+              }}
+              disabled={readerItems.length === 0}
+              className="min-h-[34px] px-2.5 inline-flex items-center gap-1.5 rounded-[4px] text-[12.5px] font-medium text-[#4e5968] dark:text-[#a7b1bf] hover:text-[#121820] dark:hover:text-[#e8edf3] hover:bg-[#f4f5f7] dark:hover:bg-[#1c2430] disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <Undo2 className="w-3.5 h-3.5" />
+              Desfazer último livro
+            </button>
+          </div>
         </div>
+
+        {inlineNoIsbnOpen && onAddManualBookInSequence && !awaitingShelf && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!inlineNoIsbnTitle.trim()) return;
+              onAddManualBookInSequence({
+                title: inlineNoIsbnTitle.trim(),
+                author: inlineNoIsbnAuthor.trim() || undefined,
+              });
+              setInlineNoIsbnTitle('');
+              setInlineNoIsbnAuthor('');
+              setInlineNoIsbnOpen(false);
+              keepScannerFocused();
+            }}
+            className="p-3.5 rounded-[5px] border border-[#1e5641]/35 bg-[#f7faf8] dark:bg-[#11211b] flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5"
+          >
+            <span className="font-mono-num text-[12px] font-semibold text-[#1e5641] dark:text-[#6fd1a6] shrink-0">
+              {locationCode} · #{String(nextPosition ?? 1).padStart(2, '0')}
+            </span>
+            <input
+              ref={inlineTitleRef}
+              type="text"
+              value={inlineNoIsbnTitle}
+              onChange={(e) => setInlineNoIsbnTitle(e.target.value)}
+              placeholder="Título do livro sem ISBN *"
+              aria-label="Título do livro sem ISBN"
+              className="flex-1 min-w-0 min-h-[38px] px-3 rounded-[4px] border border-[#d4d9e0] dark:border-[#2e3a48] bg-white dark:bg-[#0e1217] text-[13px] text-[#121820] dark:text-[#e8edf3] focus:outline-none focus:border-[#1e5641]"
+            />
+            <input
+              type="text"
+              value={inlineNoIsbnAuthor}
+              onChange={(e) => setInlineNoIsbnAuthor(e.target.value)}
+              placeholder="Autor(a) (opcional)"
+              aria-label="Autor do livro sem ISBN"
+              className="sm:w-48 min-h-[38px] px-3 rounded-[4px] border border-[#d4d9e0] dark:border-[#2e3a48] bg-white dark:bg-[#0e1217] text-[13px] text-[#121820] dark:text-[#e8edf3] focus:outline-none focus:border-[#1e5641]"
+            />
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="submit"
+                disabled={!inlineNoIsbnTitle.trim()}
+                className="min-h-[38px] px-3 rounded-[4px] bg-[#1e5641] hover:bg-[#164231] text-white text-[12.5px] font-medium disabled:opacity-45"
+              >
+                Inserir na sequência
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setInlineNoIsbnOpen(false);
+                  keepScannerFocused();
+                }}
+                className="min-h-[38px] px-2.5 rounded-[4px] text-[12.5px] text-[#4e5968] dark:text-[#a7b1bf] hover:bg-black/5 dark:hover:bg-white/5"
+              >
+                Cancelar
+              </button>
+            </div>
+          </form>
+        )}
 
         {/* Official CODE 128 quick labels */}
         <div className="pt-3 border-t border-[#eef0f3] dark:border-[#222b36] space-y-2">
@@ -647,6 +839,130 @@ export function ContinuousReaderPreviewView({
           </div>
         </div>
       </section>
+
+      {/* Highlight card of the most recently scanned book */}
+      {latestReaderItem && (() => {
+        const latestOutcome = renderOutcomeLabel(latestReaderItem);
+        const LatestOutcomeIcon = latestOutcome.Icon;
+        const latestBookcase = getBookcaseByCode(latestReaderItem.bookcaseCode);
+        return (
+          <section
+            aria-label="Último livro lido"
+            className="border border-[#1e5641]/30 dark:border-[#2b7a5b]/45 bg-white dark:bg-[#151b23] rounded-[6px] p-4 sm:p-5"
+          >
+            <div className="flex flex-col sm:flex-row items-start gap-4">
+              <IntakeCoverThumb
+                title={latestReaderItem.title || latestReaderItem.code || 'Sem título'}
+                author={latestReaderItem.author}
+                coverUrl={latestReaderItem.coverUrl}
+                coverTone={latestReaderItem.coverTone}
+                hasCover={Boolean(latestReaderItem.coverUrl)}
+                size="md"
+              />
+              <div className="min-w-0 flex-1 space-y-2 w-full">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2 text-[12px]">
+                    <span className="uppercase tracking-[0.06em] font-semibold text-[#6e7887] dark:text-[#8b98a8]">
+                      Último livro lido
+                    </span>
+                    <span className="px-2 py-0.5 rounded-[4px] bg-[#eaf2ee] dark:bg-[#1e5641]/25 text-[#1e5641] dark:text-[#6fd1a6] font-mono-num font-semibold">
+                      Estante {latestReaderItem.bookcaseCode} · {latestBookcase.name}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-[4px] bg-[#f4f5f7] dark:bg-[#1c2430] text-[#121820] dark:text-[#e8edf3] font-mono-num font-semibold">
+                      {latestReaderItem.locationCode}
+                      {latestReaderItem.positionOnShelf
+                        ? ` · Pos. #${String(latestReaderItem.positionOnShelf).padStart(2, '0')}`
+                        : ''}
+                    </span>
+                  </div>
+                  <span
+                    className={`inline-flex items-center gap-1.5 text-[12.5px] font-semibold ${latestOutcome.cls}`}
+                  >
+                    <LatestOutcomeIcon
+                      className={`w-4 h-4 shrink-0 ${latestOutcome.spin ? 'animate-spin' : ''}`}
+                    />
+                    {latestOutcome.text}
+                  </span>
+                </div>
+
+                <div className="space-y-0.5">
+                  <h3 className="font-display text-[20px] font-semibold text-[#121820] dark:text-[#e8edf3] leading-snug truncate">
+                    {latestReaderItem.title ||
+                      (latestReaderItem.lookupStatus === 'loading'
+                        ? 'Buscando dados bibliográficos e capa...'
+                        : 'Título não encontrado — salvo para preenchimento')}
+                  </h3>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px] text-[#4e5968] dark:text-[#a7b1bf]">
+                    <span>{latestReaderItem.author || 'Autor pendente'}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono-num">ISBN {latestReaderItem.code}</span>
+                    {latestReaderItem.publisher && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>{latestReaderItem.publisher}</span>
+                      </>
+                    )}
+                    {latestReaderItem.year && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono-num">{latestReaderItem.year}</span>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {latestReaderItem.status === 'repetido' && (
+                  <div className="pt-1 flex flex-wrap items-center gap-3 text-[12.5px]">
+                    <span className="text-[#9a6700] dark:text-[#e8b454]">
+                      {latestReaderItem.duplicateKind === 'na_fila'
+                        ? `Duplicidade detectada nesta fila (${latestReaderItem.duplicateRefLocation ?? latestReaderItem.locationCode}).`
+                        : `Já existe na biblioteca (${latestReaderItem.duplicateRefLocation ?? 'acervo'}).`}
+                    </span>
+                    {onToggleDuplicateResolution && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onToggleDuplicateResolution(latestReaderItem.id);
+                          keepScannerFocused();
+                        }}
+                        className="min-h-[32px] px-2.5 rounded-[4px] border border-[#1e5641]/40 bg-[#eaf2ee]/70 dark:bg-[#1e5641]/25 text-[#1e5641] dark:text-[#6fd1a6] font-medium hover:bg-[#dcebe3] dark:hover:bg-[#1e5641]/35"
+                      >
+                        {latestReaderItem.duplicateResolution === 'outro_exemplar'
+                          ? 'Marcado como exemplar adicional'
+                          : 'Cadastrar como exemplar adicional'}
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {latestReaderItem.status === 'preencher' &&
+                  latestReaderItem.lookupStatus !== 'loading' &&
+                  (onSaveSinglePending || onSavePendingToLibrary) && (
+                    <div className="pt-1 flex flex-wrap items-center gap-3 text-[12.5px]">
+                      <span className="text-[#2e5a88] dark:text-[#7db0e0]">
+                        ISBN não encontrado automaticamente. Você pode salvar como pendência e continuar lendo.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (onSaveSinglePending) {
+                            onSaveSinglePending(latestReaderItem.id);
+                          } else {
+                            onSavePendingToLibrary?.();
+                          }
+                          keepScannerFocused();
+                        }}
+                        className="min-h-[32px] px-2.5 rounded-[4px] border border-[#2e5a88]/40 bg-[#eef4fa] dark:bg-[#1a2b3d] text-[#2e5a88] dark:text-[#7db0e0] font-medium hover:opacity-90"
+                      >
+                        Salvar como pendência
+                      </button>
+                    </div>
+                  )}
+              </div>
+            </div>
+          </section>
+        );
+      })()}
 
       {/* Counters strip */}
       <div className="grid grid-cols-2 sm:grid-cols-4 border-y border-[#e3e6ea] dark:border-[#26303d] divide-x divide-y sm:divide-y-0 divide-[#e3e6ea] dark:divide-[#26303d]">
@@ -780,7 +1096,10 @@ export function ContinuousReaderPreviewView({
                           {item.status === 'repetido' && onToggleDuplicateResolution && (
                             <button
                               type="button"
-                              onClick={() => onToggleDuplicateResolution(item.id)}
+                              onClick={() => {
+                                onToggleDuplicateResolution(item.id);
+                                keepScannerFocused();
+                              }}
                               className="text-[11.5px] font-medium text-[#1e5641] dark:text-[#6fd1a6] underline underline-offset-2 whitespace-nowrap"
                             >
                               {item.duplicateResolution === 'outro_exemplar'
@@ -788,15 +1107,24 @@ export function ContinuousReaderPreviewView({
                                 : 'Adicionar exemplar'}
                             </button>
                           )}
-                          {item.status === 'preencher' && item.lookupStatus !== 'loading' && onSavePendingToLibrary && (
-                            <button
-                              type="button"
-                              onClick={onSavePendingToLibrary}
-                              className="text-[11.5px] font-medium text-[#2e5a88] dark:text-[#7db0e0] underline underline-offset-2 whitespace-nowrap"
-                            >
-                              Salvar pendente
-                            </button>
-                          )}
+                          {item.status === 'preencher' &&
+                            item.lookupStatus !== 'loading' &&
+                            (onSaveSinglePending || onSavePendingToLibrary) && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (onSaveSinglePending) {
+                                    onSaveSinglePending(item.id);
+                                  } else {
+                                    onSavePendingToLibrary?.();
+                                  }
+                                  keepScannerFocused();
+                                }}
+                                className="text-[11.5px] font-medium text-[#2e5a88] dark:text-[#7db0e0] underline underline-offset-2 whitespace-nowrap"
+                              >
+                                Salvar pendente
+                              </button>
+                            )}
                         </div>
                       </td>
                     </tr>

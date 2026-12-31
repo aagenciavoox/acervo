@@ -23,8 +23,6 @@ import {
   IntakePreviewState,
   IntakeSessionDefaults,
   PhotoBatchItem,
-  SAMPLE_BULK_LIST,
-  TEST_BARCODES_USB,
   formatLocationCode,
   getBookcaseByCode,
   getBulkListSummary,
@@ -38,12 +36,12 @@ interface BulkIntakePreviewViewProps {
   onChangeTab: (tab: BulkInputTab) => void;
   onUpdateDefaults: (next: IntakeSessionDefaults) => void;
   onChangeRawList: (raw: string) => void;
-  onLoadSampleList: () => void;
+  onLoadSampleList?: () => void;
   onEditListLine: (lineId: string, newRaw: string) => void;
   onRemoveListLine: (lineId: string) => void;
   onSendListToQueue: () => void;
   onAddPhotoFiles: (files: Array<{ fileName: string; previewUrl: string | null }>) => void;
-  onLoadSamplePhotos: () => void;
+  onLoadSamplePhotos?: () => void;
   onFixPhotoCode: (itemId: string, rawCode: string) => void;
   onReplacePhotoFile: (itemId: string, fileName: string, previewUrl: string | null) => void;
   onRemovePhotoItem: (itemId: string) => void;
@@ -104,7 +102,7 @@ function lineStatusMeta(line: BulkListLine) {
       };
     default:
       return {
-        label: 'ISBN válido (sem título na prévia)',
+        label: 'ISBN válido (buscará ficha na fila)',
         cls: 'text-[#2e5a88] dark:text-[#7db0e0]',
         Icon: AlertCircle,
       };
@@ -115,7 +113,7 @@ function photoStatusMeta(item: PhotoBatchItem) {
   switch (item.status) {
     case 'lendo':
       return {
-        label: 'Lendo imagem (exemplo)',
+        label: 'Lendo imagem',
         cls: 'text-[#2e5a88] dark:text-[#7db0e0]',
         Icon: RefreshCw,
       };
@@ -136,7 +134,7 @@ function photoStatusMeta(item: PhotoBatchItem) {
       };
     default:
       return {
-        label: 'Imagem ilegível',
+        label: 'Aguardando ISBN',
         cls: 'text-[#8b2635] dark:text-[#f08b97]',
         Icon: AlertCircle,
       };
@@ -309,16 +307,6 @@ export function BulkIntakePreviewView({
     });
     setPlusOneNotice(`Código ${cleaned} adicionado à fila. Você pode incluir o próximo agora.`);
     setPlusOneCode('');
-  };
-
-  const handlePlusOneSample = (code: string) => {
-    onAddPhotoPlusOne({
-      source: 'teste',
-      rawCode: code,
-      fileName: `captura_teste_${code.slice(-4)}.jpg`,
-      isTestSample: true,
-    });
-    setPlusOneNotice(`Código de teste ${code} adicionado à fila. Aba mantida aberta.`);
   };
 
   return (
@@ -662,8 +650,8 @@ export function BulkIntakePreviewView({
                     Selecionar lote de fotos da galeria
                   </h3>
                   <p className="text-[12.5px] text-[#6e7887] dark:text-[#8b98a8]">
-                    As imagens ficam apenas em memória neste aparelho. Nenhum envio ou reconhecimento
-                    automático é executado nesta prévia, e a câmera não abre sozinha.
+                    As imagens ficam apenas em memória neste aparelho. Informe o ISBN de cada foto
+                    para buscar a ficha e enviar para a fila de revisão.
                   </p>
                 </div>
 
@@ -712,8 +700,8 @@ export function BulkIntakePreviewView({
                     Nenhuma foto neste lote ainda
                   </p>
                   <p className="text-[12.5px] text-[#6e7887] dark:text-[#8b98a8] max-w-md mx-auto">
-                    Selecione imagens da galeria ou carregue o exemplo de teste com uma foto
-                    ilegível entre duas reconhecidas.
+                    Selecione imagens da galeria para montar o lote, informe o ISBN de cada foto e
+                    envie para a fila compartilhada.
                   </p>
                 </div>
               ) : (

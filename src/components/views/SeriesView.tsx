@@ -72,8 +72,17 @@ export function SeriesView({ analytics, onSelectBook, onSaveSeries }: SeriesView
       </div>
 
       {displayed.length === 0 ? (
-        <div className="border border-[#e3e6ea] dark:border-[#26303d] bg-white dark:bg-[#151b23] rounded-[6px] p-10 text-center text-[13.5px] text-[#6e7887]">
-          Nenhuma série encontrada para este filtro.
+        <div className="border border-[#e3e6ea] dark:border-[#26303d] bg-white dark:bg-[#151b23] rounded-[6px] p-10 text-center space-y-2">
+          <p className="font-display text-[19px] font-semibold text-[#121820] dark:text-[#e8edf3]">
+            {series.allSummaries.length === 0
+              ? 'Nenhuma série cadastrada ainda'
+              : 'Nenhuma série encontrada para este filtro'}
+          </p>
+          <p className="text-[13px] text-[#6e7887] dark:text-[#8b98a8] max-w-md mx-auto">
+            {series.allSummaries.length === 0
+              ? 'Cadastre séries ou coleções acima e associe volumes aos livros para acompanhar exemplares disponíveis e faltantes.'
+              : 'Tente selecionar outra aba de filtro acima.'}
+          </p>
         </div>
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">

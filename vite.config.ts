@@ -3,12 +3,22 @@ import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
+import {createBibliographicExpressApp} from './server/bibliographicServer';
 
 export default defineConfig(() => {
   return {
     plugins: [
       react(),
       tailwindcss(),
+      {
+        name: 'acervo-bibliographic-server-proxy',
+        configureServer(server) {
+          server.middlewares.use('/api/bibliographic', createBibliographicExpressApp());
+        },
+        configurePreviewServer(server) {
+          server.middlewares.use('/api/bibliographic', createBibliographicExpressApp());
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

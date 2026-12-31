@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { libraryRepository, migrateLibraryState } from './repository';
+import {
+  createEmptyLibraryState,
+  libraryRepository,
+  migrateLibraryState,
+} from './repository';
+import { createInitialIntakePreviewState, processSmartScan } from './intakePreview';
+import {
+  applyDashboardPresetToPreview,
+  createInitialLibraryPreviewState,
+} from './libraryPreview';
 import { SEED_BOOKCASES } from './seed';
 import { LibraryState } from '../types/library';
 
@@ -208,7 +217,7 @@ test('exportJson and importJson round-trip preserves queue, favorites, notificat
   assert.equal(parsed.state.notifications?.length, 1);
 });
 
-test('clearAll clears books and intake queue while preserving official 10 bookcases and 71 shelves', () => {
+test('clearAll clears books, authors, and intake queue while preserving official 10 bookcases and 71 shelves', () => {
   const original = buildMinimalRealState();
   const cleared = libraryRepository.clearAll(original);
 
@@ -216,6 +225,7 @@ test('clearAll clears books and intake queue while preserving official 10 bookca
   assert.equal(cleared.editions.length, 0);
   assert.equal(cleared.copies.length, 0);
   assert.equal(cleared.books.length, 0);
+  assert.equal(cleared.authors.length, 0);
   assert.equal(cleared.notifications?.length, 0);
   assert.equal(cleared.intake?.queue.length, 0);
   assert.equal(cleared.bookcases.length, 10);
@@ -224,4 +234,47 @@ test('clearAll clears books and intake queue while preserving official 10 bookca
     71
   );
   assert.equal(cleared.favorites?.length, 1);
+});
+
+test('createEmptyLibraryState starts with zero books/mocks and official 10 bookcases / 71 shelves', () => {
+  const empty = createEmptyLibraryState();
+  assert.equal(empty.books.length, 0);
+  assert.equal(empty.works.length, 0);
+  assert.equal(empty.editions.length, 0);
+  assert.equal(empty.copies.length, 0);
+  assert.equal(empty.authors.length, 0);
+  assert.equal(empty.series.length, 0);
+  assert.equal(empty.favorites?.length, 0);
+  assert.equal(empty.notifications?.length, 0);
+  assert.equal(empty.bookcases.length, 10);
+  assert.equal(
+    empty.bookcases.reduce((acc, bc) => acc + bc.shelves.length, 0),
+    71
+  );
+});
+
+test('processSmartScan with disableMockCatalog ignores INTAKE_MOCK_CATALOG and queues async lookup', () => {
+  const initial = createInitialIntakePreviewState();
+  const res = processSmartScan(initial, '9788535914061', {
+    origin: 'leitor_usb',
+    disableMockCatalog: true,
+    existingLibraryIsbns: new Map(),
+  });
+  assert.equal(res.state.queue.length, 1);
+  assert.equal(res.state.queue[0].title, '');
+  assert.equal(res.state.queue[0].lookupStatus, 'loading');
+  assert.ok(res.queuedItemForLookup);
+});
+
+test('applyDashboardPresetToPreview resolves real bookcase IDs (est-1) and authorId/sem_classificacao', () => {
+  const base = createInitialLibraryPreviewState();
+  const withBookcase = applyDashboardPresetToPreview(base, { bookcaseId: 'est-1' });
+  assert.equal(withBookcase.filters.bookcaseCode, 'E01');
+
+  const withAuthor = applyDashboardPresetToPreview(base, {
+    authorId: 'auth-1',
+    flag: 'sem_classificacao',
+  });
+  assert.equal(withAuthor.filters.authorId, 'auth-1');
+  assert.equal(withAuthor.filters.flag, 'sem_classificacao');
 });

@@ -70,7 +70,7 @@ test('series analysis classifies complete, incomplete, ongoing, and missing volu
   assert.deepEqual(bahia.missingVolumes, [3]);
 });
 
-test('pending issues detect missing cover, classification, location, incomplete authors, duplicates, and review', () => {
+test('pending issues differentiate mandatory corrections, bibliographic gaps, and optional enrichment in single grouped rows', () => {
   const analytics = computeAnalytics(SEED_BOOKS, SEED_AUTHORS, SEED_SERIES, SEED_BOOKCASES);
   assert.equal(analytics.pending.missingCover.length, 2);
   assert.equal(analytics.pending.missingClassification.length, 2);
@@ -78,7 +78,72 @@ test('pending issues detect missing cover, classification, location, incomplete 
   assert.equal(analytics.pending.incompleteAuthors.length, 2);
   assert.equal(analytics.pending.possibleDuplicates.length, 1);
   assert.equal(analytics.pending.awaitingReview.length, 2);
-  assert.equal(analytics.pending.totalPendingItems, 12);
+
+  // Each copy appears at most once in groupedCopies
+  const uniqueIds = new Set(analytics.pending.groupedCopies.map((row) => row.book.id));
+  assert.equal(uniqueIds.size, analytics.pending.groupedCopies.length);
+
+  // totalPendingItems reflects only mandatory corrections (never inflated by cover, dimensions, bio, or diversity)
+  assert.equal(analytics.pending.totalPendingItems, analytics.pending.mandatoryCount);
+  assert.ok(analytics.pending.mandatoryCount >= 3);
+  assert.ok(analytics.pending.bibliographicCount >= 2);
+  assert.ok(analytics.pending.optionalCount >= 2);
+
+  // Book missing only cover, physical measurements, and author diversity must produce 0 mandatory pending items
+  const cleanBook = {
+    ...SEED_BOOKS[0],
+    id: 'copy-clean-optional-only',
+    title: 'Livro Completo Sem Capa',
+    hasCover: false,
+    coverUrl: undefined,
+    awaitingReview: false,
+    bookcaseId: SEED_BOOKCASES[0].id,
+    shelfId: SEED_BOOKCASES[0].shelves[0].id,
+    genre: 'Romance',
+    publisher: 'Companhia das Letras',
+    publicationYear: 2022,
+    pages: 280,
+    authorIds: ['aut-incomplete-bio'],
+  };
+  const incompleteAuthor = {
+    id: 'aut-incomplete-bio',
+    name: 'Autora Real',
+    gender: 'desconhecido' as const,
+    ethnicIdentity: 'desconhecido' as const,
+    nationality: 'Desconhecido',
+    continent: 'Desconhecido' as const,
+    originalLanguage: 'Desconhecido',
+  };
+  const optionalOnly = computeAnalytics(
+    [cleanBook],
+    [incompleteAuthor],
+    [],
+    SEED_BOOKCASES,
+    [
+      {
+        id: cleanBook.id,
+        editionId: 'ed-clean',
+        bookcaseId: cleanBook.bookcaseId,
+        shelfId: cleanBook.shelfId,
+        condition: 'otimo',
+        acquisitionType: 'comprado',
+        acquisitionDate: '2026-01-01',
+        autographed: false,
+        loaned: false,
+        isPartnership: false,
+        reviewStatus: 'nao_aplicavel',
+        forDeclutter: false,
+        awaitingReview: false,
+        registeredAt: cleanBook.registeredAt,
+        spineThicknessMm: undefined,
+      },
+    ]
+  );
+  assert.equal(optionalOnly.pending.mandatoryCount, 0);
+  assert.equal(optionalOnly.pending.bibliographicCount, 0);
+  assert.equal(optionalOnly.pending.totalPendingItems, 0);
+  assert.equal(optionalOnly.pending.optionalRows.length, 1);
+  assert.equal(optionalOnly.pending.optionalAuthors.length, 1);
 });
 
 test('acquisitions and content sections compute accurately', () => {
