@@ -47,6 +47,20 @@ export function allowServerCoverUrl(raw: string): boolean {
         !host.includes('.') || /\.(local|internal|localhost|test|invalid)$/.test(host)) return false;
     const extra = (process.env.BIBLIOGRAPHIC_COVER_HOSTS ?? '')
       .split(',').map(h => h.trim().toLowerCase()).filter(Boolean);
+    // Open Library's Covers API redirects to an Internet Archive ZIP member.
+    // Permit only its documented image-shaped storage paths, not arbitrary archive URLs.
+    const archiveName = /^[lsm]_covers_\d{4,6}\/[lsm]_covers_\d{4,6}_\d{1,4}\.zip$/;
+    const coverName = /^\d{7,12}-[SLM]\.(?:jpg|jpeg|png)$/i;
+    if (host === 'archive.org') {
+      const m = url.pathname.match(/^\/download\/(.+)\/([^/]+)$/);
+      return Boolean(m && !url.search && archiveName.test(m[1]) && coverName.test(m[2]));
+    }
+    if (/^ia\d+\.us\.archive\.org$/.test(host)) {
+      const m = (url.searchParams.get('archive') ?? '').match(/^\/\d+\/items\/(.+)$/);
+      return url.pathname === '/view_archive.php' && Boolean(m && archiveName.test(m[1])
+        && coverName.test(url.searchParams.get('file') ?? '')) &&
+        [...url.searchParams.keys()].length === 2 && url.searchParams.has('archive') && url.searchParams.has('file');
+    }
     return trustedCovers.has(host) || extra.includes(host);
   } catch { return false; }
 }

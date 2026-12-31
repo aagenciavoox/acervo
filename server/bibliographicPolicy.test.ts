@@ -45,3 +45,25 @@ test('Vercel request guard prevents excessive bursts and oversized request bodie
   assert.equal(allowBibliographicRequest(req,res),false);
   await assert.rejects(readSmallJson({body:{url:'x'.repeat(20_000)}} as IncomingMessage & {body:unknown}));
 });
+
+test('Open Library cover redirects to strictly scoped Internet Archive image paths', async () => {
+  const start = 'https://covers.openlibrary.org/b/id/8172473-L.jpg?default=false';
+  const archive = 'https://archive.org/download/l_covers_0008/l_covers_0008_17.zip/0008172473-L.jpg';
+  const image = 'https://ia902809.us.archive.org/view_archive.php?archive=/18/items/l_covers_0008/l_covers_0008_17.zip&file=0008172473-L.jpg';
+  assert.equal(allowServerCoverUrl(archive), true);
+  assert.equal(allowServerCoverUrl(image), true);
+  assert.equal(allowServerCoverUrl('https://archive.org/download/unrelated/a.zip/file.jpg'), false);
+  assert.equal(allowServerCoverUrl(image + '&url=http://127.0.0.1'), false);
+  assert.equal(allowServerCoverUrl(image.replace('us.archive.org','us.archive.org.evil.example')), false);
+  const result = await validateCoverCandidate({
+    url:start,source:'open_library',sourceLabel:'OL',isExactEditionMatch:true,isEbook:false,
+    isForeignMismatch:false,isBoxMismatch:false,validated:false,
+  }, { allowNetworkUrl:allowServerCoverUrl, fetchImpl:async (input) => {
+    const u = String(input);
+    if (u === start) return new Response(null,{status:302,headers:{location:archive}});
+    if (u === archive) return new Response(null,{status:302,headers:{location:image}});
+    assert.equal(u,image);
+    return new Response(null,{status:200,headers:{'content-type':'image/jpeg','content-length':'24000'}});
+  } });
+  assert.equal(result.validationStatus,'valid');
+});
