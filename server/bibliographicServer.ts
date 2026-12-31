@@ -5,7 +5,6 @@ import path from 'node:path';
 import {
   buildProviderStatusList,
   lookupMultiProviderIsbn,
-  resolveRuntimeConfig,
   ServerProviderCredentials,
 } from '../src/lib/bibliographic/orchestrator';
 import {
@@ -19,6 +18,8 @@ import {
   parseAndNormalizeIsbn,
 } from '../src/lib/bibliographic/isbn';
 import { sharedRateLimiter } from '../src/lib/bibliographic/rateLimiter';
+import { allowServerCoverUrl, credentialsAllowed, sanitizePreferences } from './bibliographicPolicy';
+import { parsePreferenceHeader } from './vercelApiGuard';
 
 // Load server-only env files (.env and .env.local) when running locally.
 // On Vercel, process.env is populated securely from Vercel Project Environment Variables.
@@ -35,6 +36,7 @@ for (const envFile of ['.env', '.env.local']) {
  * Secrets are NEVER returned in HTTP responses, NEVER persisted in frontend storage, and NEVER logged.
  */
 export function readServerCredentialsFromEnv(): ServerProviderCredentials {
+  if (!credentialsAllowed()) return {};
   return {
     googleBooksApiKey: process.env.GOOGLE_BOOKS_API_KEY?.trim() || undefined,
     isbnLabApiToken: process.env.ISBNLAB_API_TOKEN?.trim() || undefined,
@@ -53,13 +55,23 @@ const SERVER_FOUND_TTL_MS = 24 * 60 * 60 * 1000;
 const SERVER_NOT_FOUND_TTL_MS = 60 * 60 * 1000;
 
 // Shared runtime state (persisted in-memory across warm requests on Node/Vercel)
-let sharedRuntimeConfig: BibliographicRuntimeConfig = resolveRuntimeConfig();
+function safeConfig(raw?: unknown): BibliographicRuntimeConfig {
+  const config = sanitizePreferences(raw);
+  const credentials = readServerCredentialsFromEnv();
+  if (!isBookinfoReadyOnServer({ baseUrl: credentials.bookinfoApiBaseUrl,
+    apiKey: credentials.bookinfoApiToken, accessConfirmed: credentials.bookinfoAccessConfirmed })) {
+    config.enabledByProvider.bookinfo = false;
+  }
+  return config;
+}
+const MAX_SERVER_CACHE = 500;
 const sharedServerCache = new Map<string, ServerCacheEntry>();
 
-export function handleGetProviders() {
+export function handleGetProviders(rawPreferences?: unknown) {
+  const runtimeConfig = safeConfig(rawPreferences);
   const credentials = readServerCredentialsFromEnv();
   const providers = buildProviderStatusList({
-    runtimeConfig: sharedRuntimeConfig,
+    runtimeConfig,
     credentials,
     rateLimiter: sharedRateLimiter,
   });
@@ -68,7 +80,7 @@ export function handleGetProviders() {
     body: {
       serverProxyActive: true,
       secretsPolicy: 'server_env_only' as const,
-      runtimeConfig: sharedRuntimeConfig,
+      runtimeConfig,
       providers,
       cacheEntries: sharedServerCache.size,
     },
@@ -76,61 +88,13 @@ export function handleGetProviders() {
 }
 
 export function handlePostProvidersConfig(rawBody: unknown) {
-  const body = (rawBody ?? {}) as Partial<BibliographicRuntimeConfig> & {
-    resetBackoff?: boolean;
-    clearCache?: boolean;
-  };
-  const credentials = readServerCredentialsFromEnv();
-
-  if (body.resetBackoff) {
-    sharedRateLimiter.resetBackoff();
-  }
-  if (body.clearCache) {
-    sharedServerCache.clear();
-  }
-
-  const next = resolveRuntimeConfig({
-    enabledByProvider: {
-      ...sharedRuntimeConfig.enabledByProvider,
-      ...(body.enabledByProvider ?? {}),
-    },
-    priorityOrderBr: body.priorityOrderBr ?? sharedRuntimeConfig.priorityOrderBr,
-    priorityOrderIntl: body.priorityOrderIntl ?? sharedRuntimeConfig.priorityOrderIntl,
-  });
-
-  // Enforce Bookinfo gate strictly on server: cannot be enabled unless server env credentials + confirmation exist
-  if (
-    next.enabledByProvider.bookinfo &&
-    !isBookinfoReadyOnServer({
-      baseUrl: credentials.bookinfoApiBaseUrl,
-      apiKey: credentials.bookinfoApiToken,
-      accessConfirmed: credentials.bookinfoAccessConfirmed,
-    })
-  ) {
-    next.enabledByProvider.bookinfo = false;
-  }
-
-  sharedRuntimeConfig = next;
-  const providers = buildProviderStatusList({
-    runtimeConfig: sharedRuntimeConfig,
-    credentials,
-    rateLimiter: sharedRateLimiter,
-  });
-
-  return {
-    status: 200,
-    body: {
-      ok: true,
-      serverProxyActive: true,
-      secretsPolicy: 'server_env_only' as const,
-      runtimeConfig: sharedRuntimeConfig,
-      providers,
-      cacheEntries: sharedServerCache.size,
-    },
-  };
+  // Only return the caller's preferences; never change other users' settings, global quota or cache.
+  const out = handleGetProviders(rawBody);
+  return { status: 200, body: { ...out.body, ok: true } };
 }
 
-export async function handleLookupIsbn(rawIsbn: string, bypassCache = false) {
+export async function handleLookupIsbn(rawIsbn: string, bypassCache = false, rawPreferences?: unknown) {
+  const runtimeConfig = safeConfig(rawPreferences);
   const nonBook = detectNonBookProductBarcode(rawIsbn);
   if (nonBook) {
     return {
@@ -154,8 +118,8 @@ export async function handleLookupIsbn(rawIsbn: string, bypassCache = false) {
     };
   }
 
-  const cacheKey = parsed.isbn13 ?? parsed.normalized;
-  if (!bypassCache) {
+  const cacheKey = JSON.stringify([parsed.isbn13 ?? parsed.normalized, runtimeConfig]);
+  if (!bypassCache || !credentialsAllowed()) {
     const cached = sharedServerCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
       return {
@@ -171,9 +135,15 @@ export async function handleLookupIsbn(rawIsbn: string, bypassCache = false) {
   const credentials = readServerCredentialsFromEnv();
   const record = await lookupMultiProviderIsbn(parsed.normalized, {
     credentials,
-    runtimeConfig: sharedRuntimeConfig,
+    runtimeConfig,
     rateLimiter: sharedRateLimiter,
+    allowCoverNetworkUrl: allowServerCoverUrl,
   });
+
+  if (sharedServerCache.size >= MAX_SERVER_CACHE) {
+    for (const [k, v] of sharedServerCache) if (v.expiresAt < Date.now()) sharedServerCache.delete(k);
+    if (sharedServerCache.size >= MAX_SERVER_CACHE) { const first = sharedServerCache.keys().next().value; if (first !== undefined) sharedServerCache.delete(first); }
+  }
 
   if (record.overallStatus === 'found') {
     sharedServerCache.set(cacheKey, {
@@ -195,7 +165,7 @@ export async function handleLookupIsbn(rawIsbn: string, bypassCache = false) {
 
 export async function handleValidateCover(rawUrl: unknown) {
   const url = typeof rawUrl === 'string' ? rawUrl : '';
-  if (!url.trim()) {
+  if (!url.trim() || url.length > 2048 || !url.startsWith('https://')) {
     return {
       status: 400,
       body: { error: 'URL de capa obrigatória.' },
@@ -210,7 +180,7 @@ export async function handleValidateCover(rawUrl: unknown) {
     isForeignMismatch: false,
     isBoxMismatch: false,
     validated: false,
-  });
+  }, { allowNetworkUrl: allowServerCoverUrl });
   return {
     status: 200,
     body: checked,
@@ -221,8 +191,8 @@ export function createBibliographicApiRouter(): Router {
   const router = express.Router();
   router.use(express.json({ limit: '64kb' }));
 
-  router.get('/providers', (_req: Request, res: Response) => {
-    const out = handleGetProviders();
+  router.get('/providers', (req: Request, res: Response) => {
+    const out = handleGetProviders(parsePreferenceHeader(req));
     res.status(out.status).json(out.body);
   });
 
@@ -234,7 +204,7 @@ export function createBibliographicApiRouter(): Router {
   router.get('/lookup/:isbn', async (req: Request, res: Response) => {
     const rawIsbn = String(req.params.isbn ?? '');
     const bypassCache = req.query.bypassCache === '1' || req.query.bypassCache === 'true';
-    const out = await handleLookupIsbn(rawIsbn, bypassCache);
+    const out = await handleLookupIsbn(rawIsbn, bypassCache, parsePreferenceHeader(req));
     res.status(out.status).json(out.body);
   });
 

@@ -49,6 +49,7 @@ export interface OrchestratorOptions {
   runtimeConfig?: Partial<BibliographicRuntimeConfig>;
   rateLimiter?: ProviderRateLimiterRegistry;
   skipCoverValidation?: boolean;
+  allowCoverNetworkUrl?: (url: string) => boolean;
   /** When true, queries EVERY enabled+configured provider without early stopping (ideal for real benchmarks). */
   queryAllProviders?: boolean;
 }
@@ -408,6 +409,7 @@ export async function lookupMultiProviderIsbn(
       fetchImpl,
       isOnlineImpl: isOnline,
       timeoutMs: Math.min(4500, timeoutMs),
+      allowNetworkUrl: options.allowCoverNetworkUrl,
     },
     skipCoverValidation: options.skipCoverValidation,
   });

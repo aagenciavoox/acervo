@@ -28,10 +28,7 @@ export function loadLocalBibliographicConfig(): BibliographicRuntimeConfig {
     const raw = window.localStorage.getItem(RUNTIME_CONFIG_STORAGE_KEY);
     if (!raw) return resolveRuntimeConfig();
     const parsed = JSON.parse(raw) as Partial<BibliographicRuntimeConfig>;
-    // Never allow client-side config alone to turn Bookinfo on without server confirmation
-    if (parsed.enabledByProvider) {
-      parsed.enabledByProvider.bookinfo = false;
-    }
+    // The server enforces Bookinfo access and the direct adapter independently requires authorized credentials.
     return resolveRuntimeConfig(parsed);
   } catch {
     return resolveRuntimeConfig();
@@ -65,7 +62,7 @@ export async function fetchBibliographicProviderStatus(): Promise<ProvidersApiRe
   if (canUseRelativeServerApi()) {
     try {
       const resp = await window.fetch('/api/bibliographic/providers', {
-        headers: { Accept: 'application/json' },
+        headers: { Accept: 'application/json', 'X-Acervo-Preferences': JSON.stringify(localConfig) },
       });
       if (resp.ok) {
         const data = (await resp.json()) as ProvidersApiResponse;
@@ -122,7 +119,7 @@ export async function updateBibliographicProviderConfig(
           'Content-Type': 'application/json',
           Accept: 'application/json',
         },
-        body: JSON.stringify(patch),
+        body: JSON.stringify(merged),
       });
       if (resp.ok) {
         const data = (await resp.json()) as ProvidersApiResponse;
@@ -180,10 +177,21 @@ export async function executeMultiProviderLookup(
       const qs = options?.bypassCache ? '?bypassCache=1' : '';
       const resp = await window.fetch(
         `/api/bibliographic/lookup/${encodeURIComponent(isbn)}${qs}`,
-        { headers: { Accept: 'application/json' } }
+        { headers: { Accept: 'application/json', 'X-Acervo-Preferences': JSON.stringify(loadLocalBibliographicConfig()) } }
       );
       if (resp.ok) {
         return (await resp.json()) as MergedBibliographicRecord;
+      }
+      if (resp.status === 429) {
+        return {
+          isbn, isbn13: null, isbn10: null, isBrazilianIsbn: false,
+          overallStatus: 'service_unavailable', fromCache: false, fetchedAt: new Date().toISOString(),
+          title: '', authors: [], translators: [], illustrators: [], publisher: '', publicationYear: null,
+          language: '', pages: 0, format: 'impresso', genres: [], subjects: [], coverUrl: null,
+          fieldProvenance: {}, conflicts: [], coverCandidates: [], rejectedCoverCandidates: [],
+          providerTraces: [], primarySource: null,
+          error: 'Limite temporário de consulta. A fila preserva o exemplar; tente novamente depois.',
+        };
       }
     } catch {
       // Fallback to direct public adapters if server middleware is unreachable

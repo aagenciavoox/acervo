@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { allowBibliographicRequest, parsePreferenceHeader, readSmallJson } from '../../server/vercelApiGuard';
 import { handleValidateCover } from '../../server/bibliographicServer';
 
 type VercelRequest = IncomingMessage & {
@@ -16,34 +17,12 @@ function sendJson(res: VercelResponse, status: number, body: unknown) {
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Cache-Control', 'no-store');
   if (typeof res.status === 'function' && typeof res.json === 'function') {
-    res.status(status).json(body);
+    res.status(status);
+    res.json(body);
     return;
   }
   res.statusCode = status;
   res.end(JSON.stringify(body));
-}
-
-async function parseBody(req: VercelRequest): Promise<Record<string, unknown>> {
-  if (req.body !== undefined) {
-    if (typeof req.body === 'string') {
-      try {
-        return JSON.parse(req.body) as Record<string, unknown>;
-      } catch {
-        return {};
-      }
-    }
-    return (req.body ?? {}) as Record<string, unknown>;
-  }
-  const chunks: Buffer[] = [];
-  for await (const chunk of req) {
-    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
-  }
-  if (chunks.length === 0) return {};
-  try {
-    return JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
-  } catch {
-    return {};
-  }
 }
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
@@ -51,7 +30,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     sendJson(res, 405, { error: 'Método não permitido. Use POST.' });
     return;
   }
-  const body = await parseBody(req);
-  const out = await handleValidateCover(body.url);
+  if (!allowBibliographicRequest(req, res)) { sendJson(res, 429, { error: 'Limite temporário de consultas.' }); return; }
+  let body: unknown;
+  try { body = await readSmallJson(req); } catch { sendJson(res, 400, { error: 'JSON inválido ou muito grande.' }); return; }
+  const out = await handleValidateCover((body as Record<string, unknown> | null)?.url);
   sendJson(res, out.status, out.body);
 }

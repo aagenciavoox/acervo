@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { allowBibliographicRequest, parsePreferenceHeader, readSmallJson } from '../../../server/vercelApiGuard';
 import { handleLookupIsbn } from '../../../server/bibliographicServer';
 
 type VercelRequest = IncomingMessage & {
@@ -16,7 +17,8 @@ function sendJson(res: VercelResponse, status: number, body: unknown) {
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Cache-Control', 'no-store');
   if (typeof res.status === 'function' && typeof res.json === 'function') {
-    res.status(status).json(body);
+    res.status(status);
+    res.json(body);
     return;
   }
   res.statusCode = status;
@@ -28,6 +30,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     sendJson(res, 405, { error: 'Método não permitido. Use GET.' });
     return;
   }
+  if (!allowBibliographicRequest(req, res)) { sendJson(res, 429, { error: 'Limite temporário de consultas.' }); return; }
 
   const queryIsbn = req.query?.isbn;
   const isbn = Array.isArray(queryIsbn) ? queryIsbn[0] ?? '' : String(queryIsbn ?? '');
@@ -35,6 +38,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const bypassVal = Array.isArray(rawBypass) ? rawBypass[0] : rawBypass;
   const bypassCache = bypassVal === '1' || bypassVal === 'true';
 
-  const out = await handleLookupIsbn(isbn, bypassCache);
+  const out = await handleLookupIsbn(isbn, bypassCache, parsePreferenceHeader(req));
   sendJson(res, out.status, out.body);
 }

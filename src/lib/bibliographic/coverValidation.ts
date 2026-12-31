@@ -4,6 +4,7 @@ export interface CoverValidationOptions {
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   isOnlineImpl?: () => boolean;
+  allowNetworkUrl?: (url: string) => boolean;
 }
 
 /** Minimum byte length to rule out 1x1 GIF/PNG placeholders (43–807 bytes). */
@@ -117,26 +118,41 @@ export async function validateCoverCandidate(
     };
   }
 
+  if (options.allowNetworkUrl && !options.allowNetworkUrl(cleanUrl)) {
+    return { ...candidate, url: cleanUrl, validated: false, validationStatus: 'unverified',
+      rejectedReason: 'Domínio não autorizado para validação pelo servidor; confira a capa manualmente.' };
+  }
+
   const timeoutMs = options.timeoutMs ?? 4500;
   const controller = new AbortController();
   const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    let resp = await fetchFn(cleanUrl, {
-      method: 'HEAD',
-      redirect: 'follow',
-      signal: controller.signal,
-    });
-
-    // Some CDNs return 405/403 on HEAD; retry once with a minimal 0-1023 byte Range GET (no full download)
-    if (resp.status === 405 || resp.status === 403) {
-      resp = await fetchFn(cleanUrl, {
-        method: 'GET',
-        headers: { Range: 'bytes=0-1023' },
-        redirect: 'follow',
-        signal: controller.signal,
-      });
-    }
+    const guardedFetch = async (method: 'HEAD' | 'GET'): Promise<Response> => {
+      let target = cleanUrl;
+      for (let hop = 0; hop <= 3; hop++) {
+        if (options.allowNetworkUrl && !options.allowNetworkUrl(target)) throw new Error('Domínio não autorizado');
+        const response = await fetchFn(target, {
+          method,
+          ...(method === 'GET' ? { headers: { Range: 'bytes=0-1023' } } : {}),
+          redirect: options.allowNetworkUrl ? 'manual' : 'follow',
+          signal: controller.signal,
+        });
+        if (options.allowNetworkUrl && response.status >= 300 && response.status < 400) {
+          const location = response.headers.get('location');
+          await response.body?.cancel().catch(() => {});
+          if (!location) throw new Error('Redirecionamento inválido');
+          target = new URL(location, target).toString();
+          continue;
+        }
+        // Only use headers. Do not consume the body when a host ignores Range.
+        if (method === 'GET') await response.body?.cancel().catch(() => {});
+        return response;
+      }
+      throw new Error('Redirecionamentos excessivos');
+    };
+    let resp = await guardedFetch('HEAD');
+    if (resp.status === 405 || resp.status === 403) resp = await guardedFetch('GET');
 
     if (!resp.ok) {
       return {
